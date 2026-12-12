@@ -1,0 +1,14 @@
+[project]
+name = "browndust2-local-mcp"
+version = "0.1.0"
+description = "Local, window-scoped MCP controls for Brown Dust II on Windows"
+requires-python = ">=3.11"
+dependencies = [
+  "mcp>=1.28,<2",
+  "pyautogui>=0.9.54",
+  "pywin32>=306",
+  "psutil>=6.0",
+  "Pillow>=10",
+  "rapidocr-onnxruntime>=1.4.4",
+]
+
