@@ -8,17 +8,22 @@ import re
 import time
 from typing import Any
 
-import pyautogui
 import psutil
 import win32con
 import win32gui
 import win32process
 try:
+    import dual_system
+    import fast_vision
     import screen_ops
+    import win_input
 except ImportError:  # loaded by path from a different working directory
     import sys
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import dual_system
+    import fast_vision
     import screen_ops
+    import win_input
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.utilities.types import Image
 
@@ -183,13 +188,20 @@ def launch_bd2() -> dict[str, Any]:
     }
 
 
+def _grab_client(
+    left: int, top: int, width: int, height: int, *, hwnd: int | None = None
+):
+    """Fast RGB capture of the client area (hwnd-targeted PrintWindow -> BitBlt -> ImageGrab)."""
+    return fast_vision.grab_region(left, top, width, height, hwnd=hwnd)
+
+
 @mcp.tool()
 def capture_bd2() -> Image:
     """Capture the Brown Dust II client area as an image for visual inspection."""
     hwnd, _pid = _find_game_window()
     _focus_game(hwnd)
     left, top, width, height = _client_bounds(hwnd)
-    image = pyautogui.screenshot(region=(left, top, width, height))
+    image = _grab_client(left, top, width, height, hwnd=hwnd)
     buffer = io.BytesIO()
     image.save(buffer, format="PNG")
     return Image(data=buffer.getvalue(), format="png")
@@ -203,7 +215,7 @@ def click_bd2(x: int, y: int) -> dict[str, Any]:
     left, top, width, height = _client_bounds(hwnd)
     if not (0 <= x < width and 0 <= y < height):
         raise ValueError(f"Point ({x}, {y}) is outside the client area ({width}x{height}).")
-    pyautogui.click(left + x, top + y)
+    win_input.click(left + x, top + y)
     return {"clicked": True, "client_point": {"x": x, "y": y}}
 
 
@@ -226,12 +238,7 @@ def drag_bd2(x1: int, y1: int, x2: int, y2: int, duration: float = 0.6) -> dict[
             )
     if not 0 < duration <= 5:
         raise ValueError("duration must be greater than 0 and at most 5 seconds.")
-    pyautogui.moveTo(left + x1, top + y1)
-    pyautogui.mouseDown(button="left")
-    try:
-        pyautogui.moveTo(left + x2, top + y2, duration=duration)
-    finally:
-        pyautogui.mouseUp(button="left")
+    win_input.drag(left + x1, top + y1, left + x2, top + y2, duration=duration)
     return {
         "dragged": True,
         "from": {"x": x1, "y": y1},
@@ -257,8 +264,7 @@ def scroll_bd2(clicks: int, x: int | None = None, y: int | None = None) -> dict[
         raise ValueError(f"Scroll point ({px}, {py}) is outside the client area ({width}x{height}).")
     if clicks == 0 or abs(clicks) > 20:
         raise ValueError("clicks must be a non-zero integer between -20 and 20.")
-    pyautogui.moveTo(left + px, top + py)
-    pyautogui.scroll(clicks)
+    win_input.scroll(clicks, left + px, top + py)
     return {"scrolled": clicks, "client_point": {"x": px, "y": py}}
 
 
@@ -274,25 +280,17 @@ def move_bd2(x: int, y: int) -> dict[str, Any]:
     left, top, width, height = _client_bounds(hwnd)
     if not (0 <= x < width and 0 <= y < height):
         raise ValueError(f"Point ({x}, {y}) is outside the client area ({width}x{height}).")
-    pyautogui.moveTo(left + x, top + y)
+    win_input.move(left + x, top + y)
     return {"moved": True, "client_point": {"x": x, "y": y}}
 
 
 @mcp.tool()
 def press_bd2_key(key: str) -> dict[str, Any]:
     """Send one allowlisted key directly to the focused game window."""
-    aliases = {"escape": "esc", "return": "enter", "arrowup": "up", "arrowdown": "down",
-               "arrowleft": "left", "arrowright": "right"}
-    allowed = {
-        "esc", "enter", "space", "tab", "backspace", "f", "p", "q", "w", "a", "s", "d",
-        "up", "down", "left", "right", "1", "2", "3", "4", "5", "6", "7", "8", "9",
-    }
-    normalized = aliases.get(key.strip().lower(), key.strip().lower())
-    if normalized not in allowed:
-        raise ValueError(f"Unsupported key {key!r}; allowed keys are intentionally limited.")
+    normalized = win_input.normalise_key(key)
     hwnd, _pid = _find_game_window()
     _focus_game(hwnd)
-    pyautogui.press(normalized)
+    win_input.press_key(normalized)
     return {"sent": normalized}
 
 
@@ -351,56 +349,26 @@ CASSETTE_NUMBER_BOTTOM_REF = 135.0
 CASSETTE_HEADER_AGREE_REF = 15.0  # two header reads must agree (1080 ref)
 CASSETTE_OCR_MIN_SCORE = 0.60
 CASSETTE_OCR_LONE_DIGIT_SCORE = 0.82
-_CASSETTE_OCR = None
+_FAST_OCR = fast_vision.FastOcrEngine()
+_TEMPLATES = fast_vision.TemplateStore()
 
 
 def _cassette_engine():
-    """Lazily build the local OCR engine so the other tools need no OCR deps."""
-    global _CASSETTE_OCR
-    if _CASSETTE_OCR is None:
-        from rapidocr_onnxruntime import RapidOCR
-        _CASSETTE_OCR = RapidOCR()
-    return _CASSETTE_OCR
+    """Lazily build the CPU-tuned local OCR engine (det_limit_type='max', no cls)."""
+    return _FAST_OCR._get_engine()
 
 
 def _cassette_norm(text: str) -> str:
     return "".join(str(text).lower().split())
 
 
-def _cassette_ocr(image, *, origin=(0, 0), scale=1.0, border=0) -> list[dict[str, Any]]:
-    """OCR a cropped PIL image; return boxes mapped back to client coordinates."""
-    import numpy as np
-
-    if scale != 1.0:
-        from PIL import Image as _Image
-        image = image.resize(
-            (round(image.width * scale), round(image.height * scale)), _Image.LANCZOS
-        )
-    array = np.asarray(image.convert("RGB"))
-    ox, oy = origin
-    if border:
-        import cv2
-        colour = [int(v) for v in np.median(array.reshape(-1, 3), axis=0)]
-        array = cv2.copyMakeBorder(
-            array, border, border, border, border, cv2.BORDER_CONSTANT, value=colour
-        )
-    result, _elapse = _cassette_engine()(array)
-    boxes = []
-    for points, text, score in result or []:
-        xs = [float(p[0]) for p in points]
-        ys = [float(p[1]) for p in points]
-        x0 = ox + (min(xs) - border) / scale
-        y0 = oy + (min(ys) - border) / scale
-        x1 = ox + (max(xs) - border) / scale
-        y1 = oy + (max(ys) - border) / scale
-        boxes.append({
-            "text": _cassette_norm(text),
-            "raw": str(text),
-            "score": float(score),
-            "x": x0, "y": y0, "x2": x1, "y2": y1,
-            "cx": (x0 + x1) / 2, "cy": (y0 + y1) / 2,
-        })
-    return boxes
+def _cassette_ocr(
+    image, *, origin=(0, 0), scale=1.0, border=0, rec_only: bool = False
+) -> list[dict[str, Any]]:
+    """OCR a cropped PIL image via FastOcrEngine; return boxes in client pixels."""
+    return _FAST_OCR.run(
+        image, origin=origin, scale=scale, border=border, rec_only=rec_only
+    )
 
 
 def _cassette_header_score(text: str, name: str, keys) -> int:
@@ -553,12 +521,7 @@ def _cassette_resolve_section(text: str) -> int | None:
 
 
 def _cassette_drag(left: int, top: int, x1: float, y1: float, x2: float, y2: float) -> None:
-    pyautogui.moveTo(left + x1, top + y1)
-    pyautogui.mouseDown(button="left")
-    try:
-        pyautogui.moveTo(left + x2, top + y2, duration=0.8)
-    finally:
-        pyautogui.mouseUp(button="left")
+    win_input.drag(left + x1, top + y1, left + x2, top + y2, duration=0.8)
     time.sleep(0.55)  # let the Unity scroll momentum settle before re-reading
 
 
@@ -613,7 +576,7 @@ def select_bd2_cassette(
     recenter = 0
 
     for _step in range(max_steps):
-        image = pyautogui.screenshot(region=(left, top, width, height)).convert("RGB")
+        image = _grab_client(left, top, width, height, hwnd=hwnd)
         page = _cassette_parse_page(image)
         last_state = {
             "on_collection_page": page["on_collection_page"],
@@ -743,7 +706,7 @@ def select_bd2_cassette(
         # Two agreeing header reads: do not press while a scroll is still settling.
         time.sleep(0.30)
         confirm = _cassette_parse_page(
-            pyautogui.screenshot(region=(left, top, width, height)).convert("RGB")
+            _grab_client(left, top, width, height, hwnd=hwnd)
         )
         confirmed = confirm["headers"].get(index)
         if (
@@ -771,17 +734,17 @@ def select_bd2_cassette(
             result["dry_run"] = True
             return result
 
-        pyautogui.click(left + point["x"], top + point["y"])
+        win_input.click(left + point["x"], top + point["y"])
         time.sleep(0.8)
         after = _cassette_parse_page(
-            pyautogui.screenshot(region=(left, top, width, height)).convert("RGB")
+            _grab_client(left, top, width, height, hwnd=hwnd)
         )
         if after["on_collection_page"]:
             # A swallowed press leaves the shelf up; one retry, then report.
-            pyautogui.click(left + point["x"], top + point["y"])
+            win_input.click(left + point["x"], top + point["y"])
             time.sleep(0.8)
             after = _cassette_parse_page(
-                pyautogui.screenshot(region=(left, top, width, height)).convert("RGB")
+                _grab_client(left, top, width, height, hwnd=hwnd)
             )
             steps.append({"action": "click", "repressed": True})
         else:
@@ -843,51 +806,76 @@ def _skill_find_anchor(rgb, width: int, height: int):
     import numpy as np
 
     hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
-    mask = (
+    sx = width / SKILL_REF_W
+    sy = height / SKILL_REF_H
+    ui_scale = min(sx, sy)
+    expected_x = SKILL_REF_GROUP2[0] * sx
+    expected_y = SKILL_REF_GROUP2[1] * sy
+    # The button is drawn at a fixed size for the client scale. Other golden
+    # blobs in the same corner (quest markers, hint bubbles, sunlit desert sand)
+    # either have a smaller radius or merge with bright yellow ground when the
+    # HSV band is too wide (measured 2026-12-14 on 剧情5 亚拉里克城: the opaque
+    # button stays at H≈23, S≈181-204, V≈206-255 while sunlit sand sits at
+    # H≈14-21, S≈119-174). Search only the bottom-right skill-group strip and
+    # try the tight opaque-gold pass first before falling back to the wider band.
+    expected_radius = SKILL_GROUP_RADIUS_REF * ui_scale
+    min_radius = expected_radius * 0.70
+    max_radius = expected_radius * 1.35
+    step = SKILL_GROUP_PITCH_REF * ui_scale
+    y_min = int(height * 0.85)
+    x_min = int(width * 0.80)
+    max_y_err = 0.045 * height
+    max_dist = 0.08 * min(width, height)
+
+    def _search(mask: np.ndarray):
+        m = mask.copy()
+        m[:y_min, :] = 0
+        m[:, :x_min] = 0
+        count, _labels, stats, centers = cv2.connectedComponentsWithStats(m)
+        best = None
+        for i in range(1, count):
+            x, y, bw, bh, area = stats[i]
+            if area < 80 or not (0.65 <= bw / max(1, bh) <= 1.55):
+                continue
+            radius = float((bw + bh) / 4.0)
+            if not (min_radius <= radius <= max_radius):
+                continue
+            cx, cy = float(centers[i][0]), float(centers[i][1])
+            if abs(cy - expected_y) > max_y_err:
+                continue
+            # The selected group may be 1, 2 or 3; fold the offset back to group 2
+            # so a different selected group never shifts the whole layout.
+            k = int(round((cx - expected_x) / step))
+            if abs(k) > 1:
+                continue
+            gx = float(cx - k * step)
+            distance = float(abs(gx - expected_x) + abs(cy - expected_y))
+            if distance > max_dist:
+                continue
+            if best is None or distance < best["distance"]:
+                best = {
+                    "x": gx, "y": cy, "radius": radius,
+                    # Derive radial slot scale from client geometry rather than
+                    # blob radius so anti-aliased halo trimming never shifts slots.
+                    "scale": float(ui_scale),
+                    "selected_group": k + 2,
+                    "distance": distance,
+                }
+        return best
+
+    tight = (
+        (hsv[:, :, 0] >= 20) & (hsv[:, :, 0] <= 30)
+        & (hsv[:, :, 1] > 165) & (hsv[:, :, 2] > 180)
+    ).astype(np.uint8)
+    best = _search(tight)
+    if best is not None:
+        return best
+
+    broad = (
         (hsv[:, :, 0] >= 15) & (hsv[:, :, 0] <= 40)
         & (hsv[:, :, 1] > 120) & (hsv[:, :, 2] > 140)
     ).astype(np.uint8)
-    mask[:int(height * 0.55), :] = 0
-    mask[:, :int(width * 0.60)] = 0
-    count, _labels, stats, centers = cv2.connectedComponentsWithStats(mask)
-    sx = width / SKILL_REF_W
-    expected_x = SKILL_REF_GROUP2[0] * sx
-    expected_y = SKILL_REF_GROUP2[1] * (height / SKILL_REF_H)
-    # The button is drawn at a fixed size for the client scale. Other golden
-    # blobs in the same corner (quest markers, hint bubbles) are about half
-    # this size, and one of them used to win when the real button lost its
-    # gold highlight because group 2 was already active (measured 2026-12-10:
-    # false radius 17.8 vs real 33.8 on a 2560x1476 client). Reject those.
-    expected_radius = SKILL_GROUP_RADIUS_REF * sx
-    min_radius = expected_radius * 0.75
-    max_radius = expected_radius * 1.35
-    best = None
-    for i in range(1, count):
-        x, y, bw, bh, area = stats[i]
-        if area < 80 or not (0.6 <= bw / max(1, bh) <= 1.7):
-            continue
-        radius = float((bw + bh) / 4.0)
-        if not (min_radius <= radius <= max_radius):
-            continue
-        cx, cy = float(centers[i][0]), float(centers[i][1])
-        # The selected group may be 1, 2 or 3; fold the offset back to group 2
-        # so a different selected group never shifts the whole layout.
-        step = SKILL_GROUP_PITCH_REF * sx
-        k = int(round((cx - expected_x) / step))
-        if abs(k) > 1:
-            continue
-        gx = float(cx - k * step)
-        distance = float(abs(gx - expected_x) + abs(cy - expected_y))
-        if distance > 0.20 * min(width, height):
-            continue
-        if best is None or distance < best["distance"]:
-            best = {
-                "x": gx, "y": cy, "radius": radius,
-                "scale": float(radius / SKILL_GROUP_RADIUS_REF),
-                "selected_group": k + 2,
-                "distance": distance,
-            }
-    return best
+    return _search(broad)
 
 
 def _skill_analyse(rgb, width: int, height: int, anchor: dict[str, Any]) -> dict[str, Any]:
@@ -993,7 +981,7 @@ def get_bd2_skill_states() -> dict[str, Any]:
     anchor = None
     rgb = None
     for attempt in range(2):
-        frame = pyautogui.screenshot(region=(left, top, width, height)).convert("RGB")
+        frame = _grab_client(left, top, width, height, hwnd=hwnd)
         rgb = np.asarray(frame)
         anchor = _skill_find_anchor(rgb, width, height)
         if anchor is not None:
@@ -1178,7 +1166,7 @@ def get_bd2_teleport_state() -> dict[str, Any]:
     _focus_game(hwnd)
     left, top, width, height = _client_bounds(hwnd)
     rgb = np.asarray(
-        pyautogui.screenshot(region=(left, top, width, height)).convert("RGB")
+        _grab_client(left, top, width, height, hwnd=hwnd)
     )
     anchor = _skill_find_anchor(rgb, width, height)
     if anchor is None:
@@ -1651,7 +1639,7 @@ def open_teleport_map_bd2(timeout: float = 12.0) -> dict[str, Any]:
     left, top, width, height = _client_bounds(hwnd)
     deadline = time.monotonic() + max(3.0, min(30.0, float(timeout)))
 
-    img = pyautogui.screenshot(region=(left, top, width, height)).convert("RGB")
+    img = _grab_client(left, top, width, height, hwnd=hwnd)
     anchor = _skill_find_anchor(np.asarray(img), width, height)
     if anchor is None:
         return {
@@ -1675,12 +1663,12 @@ def open_teleport_map_bd2(timeout: float = 12.0) -> dict[str, Any]:
         }
 
     cx, cy = f_icon["center"]["x"], f_icon["center"]["y"]
-    pyautogui.click(left + cx, top + cy)
+    win_input.click(left + cx, top + cy)
 
     last_title = ""
     while time.monotonic() < deadline:
         time.sleep(0.35)
-        img = pyautogui.screenshot(region=(left, top, width, height)).convert("RGB")
+        img = _grab_client(left, top, width, height, hwnd=hwnd)
         last_title = _teleport_map_text(img, width, height, TELEPORT_MAP_TITLE_REGION)
         if "移动魔法阵" in last_title:
             state = _teleport_map_state(img, width, height, with_markers=True)
@@ -1764,7 +1752,7 @@ def cast_teleport_skill_bd2(slot: int = 5, timeout: float = 12.0) -> dict[str, A
     left, top, width, height = _client_bounds(hwnd)
     deadline = time.monotonic() + max(3.0, min(30.0, float(timeout)))
 
-    img = pyautogui.screenshot(region=(left, top, width, height)).convert("RGB")
+    img = _grab_client(left, top, width, height, hwnd=hwnd)
     anchor = _skill_find_anchor(np.asarray(img), width, height)
     if anchor is None:
         return {
@@ -1787,12 +1775,12 @@ def cast_teleport_skill_bd2(slot: int = 5, timeout: float = 12.0) -> dict[str, A
         }
 
     cx, cy = target["center"]["x"], target["center"]["y"]
-    pyautogui.click(left + cx, top + cy)
+    win_input.click(left + cx, top + cy)
 
     last_title = ""
     while time.monotonic() < deadline:
         time.sleep(0.35)
-        img = pyautogui.screenshot(region=(left, top, width, height)).convert("RGB")
+        img = _grab_client(left, top, width, height, hwnd=hwnd)
         last_title = _teleport_map_text(img, width, height, TELEPORT_MAP_TITLE_REGION)
         if "移动魔法阵" in last_title:
             state = _teleport_map_state(img, width, height, with_markers=True)
@@ -1859,7 +1847,7 @@ def teleport_map_go_bd2(
     left, top, width, height = _client_bounds(hwnd)
     deadline = time.monotonic() + max(5.0, min(40.0, float(timeout)))
 
-    img = pyautogui.screenshot(region=(left, top, width, height)).convert("RGB")
+    img = _grab_client(left, top, width, height, hwnd=hwnd)
     title = _teleport_map_text(img, width, height, TELEPORT_MAP_TITLE_REGION)
     if "移动魔法阵" not in title:
         return {
@@ -1922,12 +1910,12 @@ def teleport_map_go_bd2(
             "client_size": {"width": width, "height": height},
         }
 
-    pyautogui.click(left + point["x"], top + point["y"])
+    win_input.click(left + point["x"], top + point["y"])
 
     confirmed_dialog = False
     while time.monotonic() < deadline:
         time.sleep(0.4)
-        img = pyautogui.screenshot(region=(left, top, width, height)).convert("RGB")
+        img = _grab_client(left, top, width, height, hwnd=hwnd)
         if not confirmed_dialog and _teleport_confirm_dialog(img, width, height):
             target = _teleport_click_confirm(img, width, height)
             if target is None:
@@ -1940,7 +1928,7 @@ def teleport_map_go_bd2(
                         "read. Capture the screen; do not click blindly."
                     ),
                 }
-            pyautogui.click(left + target["x"], top + target["y"])
+            win_input.click(left + target["x"], top + target["y"])
             confirmed_dialog = True
             continue
         anchor = _skill_find_anchor(np.asarray(img), width, height)
@@ -1953,7 +1941,7 @@ def teleport_map_go_bd2(
             if float(np.percentile(np.asarray(img.convert("L")), 95)) < 40.0:
                 continue
             time.sleep(0.45)
-            settled = pyautogui.screenshot(region=(left, top, width, height)).convert("RGB")
+            settled = _grab_client(left, top, width, height, hwnd=hwnd)
             if float(np.percentile(np.asarray(settled.convert("L")), 95)) < 40.0:
                 continue
             anchor = _skill_find_anchor(np.asarray(settled), width, height)
@@ -2121,9 +2109,9 @@ def _collect_ctx() -> dict[str, Any]:
 def _collect_grab(ctx: dict[str, Any]):
     import numpy as np
 
-    img = pyautogui.screenshot(
-        region=(ctx["left"], ctx["top"], ctx["width"], ctx["height"])
-    ).convert("RGB")
+    img = _grab_client(
+        ctx["left"], ctx["top"], ctx["width"], ctx["height"], hwnd=ctx.get("hwnd")
+    )
     return img, np.asarray(img)
 
 
@@ -2200,7 +2188,7 @@ def _collect_ensure_group(ctx: dict[str, Any]) -> dict[str, Any]:
         return states
     last: dict[str, Any] = states
     for attempt in range(2):
-        pyautogui.click(
+        win_input.click(
             ctx["left"] + int(ctx["width"] * COLLECT_GROUP_BTN_RATIO[0]),
             ctx["top"] + int(ctx["height"] * COLLECT_GROUP_BTN_RATIO[1]),
         )
@@ -2288,7 +2276,7 @@ def _collect_travel_town(ctx: dict[str, Any], position: int = 1) -> dict[str, An
             "page": page,
             "message": "No numbered marker and no gold ring on this page.",
         }
-    pyautogui.click(ctx["left"] + ring["center"]["x"], ctx["top"] + ring["center"]["y"])
+    win_input.click(ctx["left"] + ring["center"]["x"], ctx["top"] + ring["center"]["y"])
     for _ in range(10):
         time.sleep(0.6)
         img, _rgb = _collect_grab(ctx)
@@ -2362,11 +2350,11 @@ def _collect_press(ctx: dict[str, Any], states: dict[str, Any], slot: int) -> di
     for attempt in range(2):
         if attempt == 1 and slot == COLLECT_SLOT_SEARCH:
             # Second try: the reported centroid, in case the bar moved.
-            pyautogui.click(
+            win_input.click(
                 ctx["left"] + entry["center"]["x"], ctx["top"] + entry["center"]["y"]
             )
         else:
-            pyautogui.click(*click_xy)
+            win_input.click(*click_xy)
         deadline = time.monotonic() + 2.6
         while time.monotonic() < deadline:
             time.sleep(0.6)
@@ -2438,7 +2426,7 @@ def _collect_turn_once(ctx: dict[str, Any], page: dict[str, Any], direction: str
     left arrow on screen).
     """
     fx, fy = COLLECT_MAP_ARROW_RIGHT if direction == "right" else COLLECT_MAP_ARROW_LEFT
-    pyautogui.click(ctx["left"] + int(ctx["width"] * fx), ctx["top"] + int(ctx["height"] * fy))
+    win_input.click(ctx["left"] + int(ctx["width"] * fx), ctx["top"] + int(ctx["height"] * fy))
     time.sleep(0.55)
     after = _collect_page(ctx)
     same = (
@@ -2511,7 +2499,7 @@ def _collect_goto_position(ctx: dict[str, Any], position: int) -> dict[str, Any]
 
 def _collect_close_map(ctx: dict[str, Any]) -> dict[str, Any]:
     """Close the teleport map with its back arrow and confirm the field is back."""
-    pyautogui.click(
+    win_input.click(
         ctx["left"] + int(ctx["width"] * COLLECT_MAP_BACK[0]),
         ctx["top"] + int(ctx["height"] * COLLECT_MAP_BACK[1]),
     )
@@ -2904,13 +2892,13 @@ def _screen_open() -> dict[str, Any]:
     hwnd, _pid = _find_game_window()
     _focus_game(hwnd)
     left, top, width, height = _client_bounds(hwnd)
-    return {"left": left, "top": top, "width": width, "height": height}
+    return {"hwnd": hwnd, "left": left, "top": top, "width": width, "height": height}
 
 
 def _screen_grab(ctx: dict[str, Any]):
-    return pyautogui.screenshot(
-        region=(ctx["left"], ctx["top"], ctx["width"], ctx["height"])
-    ).convert("RGB")
+    return _grab_client(
+        ctx["left"], ctx["top"], ctx["width"], ctx["height"], hwnd=ctx.get("hwnd")
+    )
 
 
 def _screen_point(ctx: dict[str, Any], x: float, y: float) -> tuple[int, int]:
@@ -2925,18 +2913,13 @@ def _screen_act(ctx: dict[str, Any], action: dict[str, Any]) -> None:
     kind = action["kind"]
     if kind == "click":
         px, py = _screen_point(ctx, action["x"], action["y"])
-        pyautogui.click(px, py)
+        win_input.click(px, py)
     elif kind == "key":
-        pyautogui.press(action["key"])
+        win_input.press_key(action["key"])
     elif kind == "drag":
         x1, y1 = _screen_point(ctx, action["x1"], action["y1"])
         x2, y2 = _screen_point(ctx, action["x2"], action["y2"])
-        pyautogui.moveTo(x1, y1)
-        pyautogui.mouseDown(button="left")
-        try:
-            pyautogui.moveTo(x2, y2, duration=action["duration"])
-        finally:
-            pyautogui.mouseUp(button="left")
+        win_input.drag(x1, y1, x2, y2, duration=action["duration"])
     else:
         raise ValueError(f"unsupported action {kind!r}")
 
@@ -2947,6 +2930,9 @@ def _screen_evaluator(ctx: dict[str, Any]) -> screen_ops.Evaluator:
         ocr_fn=_cassette_ocr,
         width=ctx["width"],
         height=ctx["height"],
+        template_fn=_TEMPLATES.match,
+        skip_unchanged_ocr=True,
+        on_ocr_skip=fast_vision.PERF.record_ocr_skip,
     )
 
 
@@ -3141,15 +3127,18 @@ def ocr_bd2_region(
     min_score: float = 0.6,
     click_text: str | None = None,
     dry_run: bool = True,
+    rec_only: bool = False,
 ) -> dict[str, Any]:
     """Read text in a region (or the whole client) and optionally click a match.
 
     Boxes and centres are client-relative and can be passed to click_bd2.
     scale (2.0/3.0) plus border re-read a small crop enlarged with a padded
-    edge. match='exact' avoids substring hits; 'best' prefers an exact hit and
-    marks an approximation; exclude drops boxes containing a confusing longer
-    word. Reading has no side effect. Clicking needs click_text AND
-    dry_run=False, and refuses an ambiguous match (reason 'ambiguous_match').
+    edge. Set rec_only=True on a tight single-line crop (counts, badges, short
+    labels) to skip text detection (~8 ms instead of ~120 ms). match='exact'
+    avoids substring hits; 'best' prefers an exact hit and marks an
+    approximation; exclude drops boxes containing a confusing longer word.
+    Reading has no side effect. Clicking needs click_text AND dry_run=False,
+    and refuses an ambiguous match (reason 'ambiguous_match').
     """
     try:
         ctx = _screen_open()
@@ -3164,6 +3153,7 @@ def ocr_bd2_region(
             origin=origin,
             scale=screen_ops.clamp_number(scale, 1.0, 4.0, default=1.0),
             border=int(screen_ops.clamp_number(border, 0, 64, default=0)),
+            rec_only=bool(rec_only),
         ) or []
         matches = screen_ops.match_boxes(
             boxes,
@@ -3234,64 +3224,16 @@ _WALK_ALLOWED_KEYS = {"w", "a", "s", "d"}
 
 
 def _hold_keys_in_window(hwnd: int, ctx: dict, keys: list[str], seconds: float) -> bool:
-    """Hold WASD using scan-code input; delivery is not proof of movement."""
-    import ctypes
-    from ctypes import wintypes
-
-    class KeyboardInput(ctypes.Structure):
-        _fields_ = [("vk", wintypes.WORD), ("scan", wintypes.WORD),
-                    ("flags", wintypes.DWORD), ("time", wintypes.DWORD),
-                    ("extra", ctypes.c_size_t)]
-
-    class MouseInput(ctypes.Structure):
-        _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG),
-                    ("data", wintypes.DWORD), ("flags", wintypes.DWORD),
-                    ("time", wintypes.DWORD), ("extra", ctypes.c_size_t)]
-
-    class InputUnion(ctypes.Union):
-        _fields_ = [("ki", KeyboardInput), ("mi", MouseInput)]
-
-    class Input(ctypes.Structure):
-        _anonymous_ = ("u",)
-        _fields_ = [("type", wintypes.DWORD), ("u", InputUnion)]
-
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(Input), ctypes.c_int]
-    user32.SendInput.restype = wintypes.UINT
-    scan_codes = {"w": 0x11, "a": 0x1E, "s": 0x1F, "d": 0x20}
-    unique_keys = list(dict.fromkeys(keys))
-    if not unique_keys or any(key not in scan_codes for key in unique_keys):
+    """Hold WASD using scan-code SendInput; delivery is not proof of movement."""
+    unique_keys = list(dict.fromkeys(str(k).strip().lower() for k in keys))
+    if not unique_keys or any(key not in _WALK_ALLOWED_KEYS for key in unique_keys):
         raise ValueError("Only WASD scan-code input is supported.")
-
-    def send(key: str, release: bool = False) -> None:
-        event = Input(type=1, ki=KeyboardInput(
-            0, scan_codes[key], 0x0008 | (0x0002 if release else 0), 0, 0))
-        ctypes.set_last_error(0)
-        if user32.SendInput(1, ctypes.byref(event), ctypes.sizeof(Input)) != 1:
-            raise RuntimeError(
-                f"Keyboard input was not inserted for {key!r}; "
-                f"release={release}, winerror={ctypes.get_last_error()}.")
-
     _focus_game(hwnd)
-    pressed = []
-    try:
-        for key in unique_keys:
-            send(key)
-            pressed.append(key)
-        deadline = time.monotonic() + max(0.0, seconds)
-        while time.monotonic() < deadline:
-            if win32gui.GetForegroundWindow() != hwnd:
-                raise RuntimeError("Game lost focus; movement keys released early.")
-            time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
-    finally:
-        release_errors = []
-        for key in reversed(pressed):
-            try:
-                send(key, release=True)
-            except RuntimeError as exc:
-                release_errors.append(str(exc))
-        if release_errors:
-            raise RuntimeError("; ".join(release_errors))
+    win_input.hold_keys(
+        unique_keys,
+        seconds,
+        check_focus=lambda: win32gui.GetForegroundWindow() == hwnd,
+    )
     return True
 
 
@@ -3374,7 +3316,7 @@ def walk_to_pvp_stage(
     history: list[str] = []
 
     def grab():
-        return pyautogui.screenshot(region=(left, top, width, height))
+        return _grab_client(left, top, width, height, hwnd=hwnd)
 
     def pre_battle_visible() -> bool:
         if time.monotonic() >= deadline:
@@ -3414,7 +3356,7 @@ def walk_to_pvp_stage(
 
         # 1. Open minimap by clicking on it.
         _focus_game(hwnd)
-        pyautogui.click(left + mm_cx, top + mm_cy)
+        win_input.click(left + mm_cx, top + mm_cy)
         time.sleep(0.5)   # wait for expand animation
 
         # 2. Screenshot with minimap open.
@@ -3425,7 +3367,7 @@ def walk_to_pvp_stage(
         direction = _swo.find_minimap_direction(frame)
 
         # 4. Close expanded map by pressing the back (<) button top-left.
-        pyautogui.click(left + back_cx, top + back_cy)
+        win_input.click(left + back_cx, top + back_cy)
         time.sleep(0.4)
 
         if direction is None:
@@ -4183,14 +4125,28 @@ def _craft_digits(boxes) -> int | None:
 class _CraftDriver:
     """Supplies craft_daily.CraftDailyFlow with observations and inputs."""
 
-    settle_seconds = 1.1
+    settle_seconds = 0.8
+    drag_settle_seconds = 0.45
 
     def __init__(self, flow):
         self.flow = flow
+        self._dynamic_points: dict[str, tuple[float, float]] = {}
 
     def _grab(self):
         ctx = _screen_open()
         return ctx, _screen_grab(ctx)
+
+    def find_n_row(self) -> dict[str, Any] | None:
+        _ctx, frame = self._grab()
+        hit = self.flow.detect_n_row(frame)
+        if hit is not None:
+            self._dynamic_points["n_cell_sword"] = hit["n_cell_sword"]
+            self._dynamic_points["n_cell_staff"] = hit["n_cell_staff"]
+        return hit
+
+    def grid_fingerprint(self):
+        _ctx, frame = self._grab()
+        return self.flow.grid_fingerprint(frame)
 
     def observe(self) -> dict[str, Any]:
         _ctx, frame = self._grab()
@@ -4217,7 +4173,14 @@ class _CraftDriver:
     # -- single-ROI reads used inside the retry loops -----------------------
     def enhance_value(self) -> int | None:
         _ctx, frame = self._grab()
-        return _craft_digits(_craft_ocr(frame, "enhance_value"))
+        w, h = frame.size
+        x, y, rw, rh = _CRAFT_REGIONS["enhance_value"]
+        box = (round(x * w), round(y * h), round((x + rw) * w), round((y + rh) * h))
+        crop = frame.crop(box)
+        val = _craft_digits(_cassette_ocr(crop, origin=(box[0], box[1]), rec_only=True) or [])
+        if val is not None:
+            return val
+        return _craft_digits(_cassette_ocr(crop, origin=(box[0], box[1])) or [])
 
     def autodismantle(self) -> bool | None:
         _ctx, frame = self._grab()
@@ -4235,7 +4198,7 @@ class _CraftDriver:
         return None
 
     def click(self, name: str) -> None:
-        nx, ny = self.flow.POINTS[name]
+        nx, ny = self._dynamic_points.get(name, self.flow.POINTS[name])
         if name == "enhance":
             # 这是唯一花钱的按钮：按下去之前重读整页，强化值不是 7 或自动分解
             # 没开就绝不点。
@@ -4618,9 +4581,7 @@ def daily_house_bd2(timeout: float = 120.0, dry_run: bool = False) -> dict[str, 
         if (current_hwnd, current_pid) != (hwnd, pid):
             raise RuntimeError("game window identity changed")
         left, top, width, height = _client_bounds(hwnd)
-        image = pyautogui.screenshot(
-            region=(left, top, width, height)
-        ).convert("RGB")
+        image = _grab_client(left, top, width, height, hwnd=hwnd)
         if image.size != (width, height):
             raise RuntimeError("client capture has an unexpected size")
         return image, (hwnd, left, top, width, height, pid), bool(
@@ -4636,7 +4597,7 @@ def daily_house_bd2(timeout: float = 120.0, dry_run: bool = False) -> dict[str, 
         left, top, width, height = _client_bounds(hwnd)
         if not (0 <= x < width and 0 <= y < height):
             raise ValueError("click is outside the client area")
-        pyautogui.click(left + int(x), top + int(y))
+        win_input.click(left + int(x), top + int(y))
 
     game_io = io_mod.GameIO(snapshot, ocr, click)
 
@@ -4689,6 +4650,242 @@ def daily_house_bd2(timeout: float = 120.0, dry_run: bool = False) -> dict[str, 
     result["transient_unknown_frames"] = state["unknown_frames"]
     result["last_scene"] = state["last_scene"]
     return result
+
+
+# ---------------------------------------------------------------------------
+# Fast-Slow Dual System (System 1 local fast path <-> System 2 VLM escalation)
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool(structured_output=False)
+def inspect_bd2_for_vlm(
+    roi: list[float] | None = None,
+    relative: bool = True,
+    max_width: int = 1280,
+    draw_grid: bool = True,
+    include_ocr: bool = True,
+    include_icons: bool = True,
+    image_format: str = "jpeg",
+) -> list[Any]:
+    """System 2 visual inspector: return an annotated preview + Set-of-Mark manifest.
+
+    Use this when System 1 fails (``unrecognized_page``, ``stuck``, drifting
+    promo ``×``, Story-5 gold ring, unfamiliar modal). Returns BOTH a compact
+    annotated image (downscaled to ``max_width`` with optional 0.1 coordinate
+    grid and ``#1``/``#2`` boxes) AND a JSON manifest mapping each mark id to
+    exact **full client coordinates** (``cx``, ``cy``, ``rx``, ``ry``) ready
+    for ``click_bd2`` or ``learn_bd2_template``.
+    """
+    try:
+        ctx = _screen_open()
+    except (GameWindowNotFound, RuntimeError) as exc:
+        return [_screen_unavailable(exc)]
+    try:
+        frame = _screen_grab(ctx)
+        bundle = dual_system.build_vlm_inspection(
+            frame,
+            roi=roi,
+            relative=relative,
+            max_width=int(screen_ops.clamp_number(max_width, 320, 2560, default=1280)),
+            draw_grid=bool(draw_grid),
+            include_ocr=bool(include_ocr),
+            include_icons=bool(include_icons),
+            ocr_fn=_cassette_ocr if include_ocr else None,
+            image_format=image_format,
+        )
+    except ValueError as exc:
+        return [_screen_bad(exc)]
+    except Exception as exc:
+        return [{"ok": False, "reason": "inspect_failed", "message": str(exc)}]
+
+    fast_vision.PERF.record_escalation()
+    manifest = {
+        "ok": True,
+        "system": "system2_vlm",
+        "client_size": bundle["client_size"],
+        "preview_size": bundle["preview_size"],
+        "roi": bundle["roi"],
+        "mark_count": bundle["mark_count"],
+        "marks": bundle["marks"],
+    }
+    return [Image(data=bundle["image_bytes"], format=bundle["format"]), manifest]
+
+
+@mcp.tool()
+def learn_bd2_template(
+    name: str,
+    x: float,
+    y: float,
+    box_w: int = 56,
+    box_h: int = 56,
+    search_roi: list[float] | None = None,
+    note: str = "",
+) -> dict[str, Any]:
+    """Promote a UI element found by System 2 into System 1's local template cache.
+
+    Captures the live client, crops a grayscale patch centred at client pixel
+    ``(x, y)`` of size ``box_w x box_h`` and saves it under
+    ``mcp_server/.local_cache/<name>.png`` (gitignored, zero game assets in
+    git). Future calls to ``match_bd2_template``, ``smart_locate_bd2`` or
+    ``template_match`` conditions locate it in ~2-10 ms on CPU.
+    ``search_roi`` is an optional relative ``[x, y, w, h]`` default search band.
+    """
+    try:
+        ctx = _screen_open()
+    except (GameWindowNotFound, RuntimeError) as exc:
+        return _screen_unavailable(exc)
+    try:
+        if not (0 <= x < ctx["width"] and 0 <= y < ctx["height"]):
+            raise ValueError(
+                f"Point ({x}, {y}) is outside client area ({ctx['width']}x{ctx['height']})."
+            )
+        if search_roi is not None:
+            screen_ops.resolve_roi(search_roi, ctx["width"], ctx["height"], relative=True)
+        frame = _screen_grab(ctx)
+        return _TEMPLATES.save_from_frame(
+            name,
+            frame,
+            cx=x,
+            cy=y,
+            box_w=int(screen_ops.clamp_number(box_w, 12, 400, default=56)),
+            box_h=int(screen_ops.clamp_number(box_h, 12, 400, default=56)),
+            search_roi=search_roi,
+            note=note,
+        )
+    except ValueError as exc:
+        return _screen_bad(exc)
+
+
+@mcp.tool()
+def match_bd2_template(
+    name: str,
+    roi: list[float] | None = None,
+    relative: bool = True,
+    threshold: float = 0.85,
+    click: bool = False,
+    dry_run: bool = True,
+    reject_ambiguous: bool = True,
+) -> dict[str, Any]:
+    """System 1 ultra-fast (~2-10 ms) local template lookup and optional click.
+
+    Matches a template previously saved via ``learn_bd2_template`` against the
+    live client using multi-scale OpenCV ``TM_CCOEFF_NORMED``. Never clicks
+    unless ``click=True`` AND ``dry_run=False`` AND the match is confident and
+    unambiguous.
+    """
+    try:
+        ctx = _screen_open()
+    except (GameWindowNotFound, RuntimeError) as exc:
+        return _screen_unavailable(exc)
+    try:
+        frame = _screen_grab(ctx)
+        res = _TEMPLATES.match(
+            name,
+            frame,
+            roi=roi,
+            relative=relative,
+            threshold=screen_ops.clamp_number(threshold, 0.1, 1.0, default=0.85),
+            reject_ambiguous=bool(reject_ambiguous),
+        )
+    except ValueError as exc:
+        return _screen_bad(exc)
+
+    res["clicked"] = False
+    res["client_size"] = {"width": int(ctx["width"]), "height": int(ctx["height"])}
+    if click and res.get("matched") and not dry_run:
+        px, py = _screen_point(ctx, res["cx"], res["cy"])
+        win_input.click(px, py)
+        res["clicked"] = True
+        res["reason"] = "matched_and_clicked"
+    elif click and res.get("matched") and dry_run:
+        res["reason"] = "dry_run_match"
+    return res
+
+
+@mcp.tool()
+def list_bd2_templates(delete_name: str | None = None) -> dict[str, Any]:
+    """List local templates in ``.local_cache/``, or delete one by name."""
+    deleted = None
+    if delete_name:
+        try:
+            deleted = {"name": delete_name, "removed": _TEMPLATES.delete(delete_name)}
+        except ValueError as exc:
+            return _screen_bad(exc)
+    items = _TEMPLATES.list_templates()
+    return {"ok": True, "count": len(items), "templates": items, "deleted": deleted}
+
+
+@mcp.tool()
+def smart_locate_bd2(
+    template: str | None = None,
+    texts: list[str] | None = None,
+    roi: list[float] | None = None,
+    relative: bool = True,
+    template_threshold: float = 0.85,
+    ocr_match: str = "best",
+    ocr_exclude: list[str] | None = None,
+    rec_only: bool = False,
+    click: bool = False,
+    dry_run: bool = True,
+) -> dict[str, Any]:
+    """Fast-Slow router: try System 1 (template -> fast OCR), else escalate to System 2.
+
+    1. If ``template`` is given and cached locally, runs OpenCV template
+       matching (~2-10 ms).
+    2. Otherwise, if ``texts`` is given, runs CPU-tuned RapidOCR inside ``roi``
+       (~8 ms with ``rec_only=True``, ~120 ms with full det+rec).
+    3. If neither matches uniquely, returns ``needs_system2=True`` with a clean
+       escalation payload so the caller can invoke ``inspect_bd2_for_vlm`` and
+       optionally promote the target via ``learn_bd2_template``.
+
+    Never clicks unless ``click=True`` AND ``dry_run=False``.
+    """
+    if not template and not texts:
+        return _screen_bad(ValueError("Supply at least one of 'template' or 'texts'."))
+    try:
+        ctx = _screen_open()
+    except (GameWindowNotFound, RuntimeError) as exc:
+        return _screen_unavailable(exc)
+    try:
+        frame = _screen_grab(ctx)
+        verdict = dual_system.resolve_target_fast_slow(
+            frame,
+            template_store=_TEMPLATES,
+            ocr_fn=_cassette_ocr,
+            template=template,
+            texts=texts,
+            roi=roi,
+            relative=relative,
+            template_threshold=screen_ops.clamp_number(
+                template_threshold, 0.1, 1.0, default=0.85
+            ),
+            ocr_match=ocr_match,
+            ocr_exclude=ocr_exclude,
+            rec_only=bool(rec_only),
+        )
+    except ValueError as exc:
+        return _screen_bad(exc)
+
+    verdict["clicked"] = False
+    if click and verdict.get("ok") and not dry_run:
+        pt = verdict["point"]
+        px, py = _screen_point(ctx, pt["x"], pt["y"])
+        win_input.click(px, py)
+        verdict["clicked"] = True
+        verdict["reason"] = f"{verdict['reason']}_and_clicked"
+    elif click and verdict.get("ok") and dry_run:
+        verdict["reason"] = f"{verdict['reason']}_dry_run"
+    return verdict
+
+
+@mcp.tool()
+def get_bd2_perf_stats(reset: bool = False) -> dict[str, Any]:
+    """Return in-process latency telemetry for capture, OCR, templates and System 2."""
+    snap = fast_vision.PERF.snapshot()
+    if reset:
+        fast_vision.PERF.reset()
+        snap["reset"] = True
+    return {"ok": True, **snap}
 
 
 if __name__ == "__main__":

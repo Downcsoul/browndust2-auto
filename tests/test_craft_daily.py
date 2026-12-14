@@ -247,6 +247,51 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(out["reason"], "result_not_shown")
         self.assertEqual(game.clicks.count("enhance"), 1)
 
+    def test_scroll_stops_as_soon_as_n_row_visible(self):
+        # Case A: N row already visible -> 0 drags
+        game0 = FakeGame(start="list")
+        game0.find_n_row = lambda: {
+            "n_cell_sword": (0.4058, 0.796),
+            "n_cell_staff": (0.4715, 0.796),
+        }
+        out0 = run(game0)
+        self.assertTrue(out0["ok"], out0)
+        self.assertEqual(out0["steps"].count("drag_up"), 0)
+
+        # Case B: N row appears right after 1 drag -> only 1 drag (not 5)
+        game1 = FakeGame(start="list")
+        drag_count = {"n": 0}
+        orig_drag = game1.drag_up
+
+        def drag_up():
+            drag_count["n"] += 1
+            orig_drag()
+
+        game1.drag_up = drag_up
+        game1.find_n_row = lambda: (
+            {"n_cell_sword": (0.4058, 0.796), "n_cell_staff": (0.4715, 0.796)}
+            if drag_count["n"] >= 1 else None
+        )
+        out1 = run(game1)
+        self.assertTrue(out1["ok"], out1)
+        self.assertEqual(out1["steps"].count("drag_up"), 1)
+
+    def test_detect_n_row_on_synthetic_grid(self):
+        from PIL import Image, ImageDraw
+
+        img = Image.new("RGB", (1280, 738), (28, 32, 42))
+        d = ImageDraw.Draw(img)
+        # Draw 8 evenly spaced green N badges across y=0.78
+        for col in range(8):
+            bx = int((0.4288 + col * 0.0657) * 1280)
+            by = int(0.775 * 738)
+            d.rectangle([bx - 5, by - 6, bx + 5, by + 6], fill=(95, 225, 105))
+        hit = m.detect_n_row(img)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["badge_count"], 8)
+        self.assertAlmostEqual(hit["n_cell_sword"][0], 0.4059, delta=0.005)
+        self.assertAlmostEqual(hit["n_cell_staff"][0], 0.4715, delta=0.005)
+
 
 if __name__ == "__main__":
     unittest.main()

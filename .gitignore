@@ -7,7 +7,11 @@ __pycache__/
 
 # ---- 本机运行状态与临时截图 ----
 # .daily_state.json 记录「今天跑过什么」，因人因地而异，不属于代码
+# .local_cache/ 存放系统2现场教给系统1的本机灰度模板，绝不入库
+# .agents/plugins/ 为特定宿主（如 Antigravity）的本机项目级插件配置（含本机绝对路径），不入库
 .daily_state.json
+.local_cache/
+.agents/plugins/
 bd2_*.png
 *.log
 

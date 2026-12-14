@@ -189,6 +189,125 @@ def settings_state(texts):
     return enhance_on, amount
 
 
+def detect_n_row(frame) -> dict | None:
+    """Locate the first green ``N``-tier equipment row on the craft list (<2 ms).
+
+    The right-hand equipment grid (x 0.36..0.92, y 0.14..0.96) is static even
+    while the character portrait on the left animates. Every N-tier card carries
+    a bright green ``N`` badge at its top-right corner; the first N row has 8
+    evenly spaced columns (pitch ~0.0657w) starting with 佣兵剑 (col 0) and
+    佣兵手杖 (col 1). Requiring >=6 evenly spaced green badges in one horizontal
+    band makes false positives from UR/SR/R rows or stray green gems impossible.
+
+    Returns ``{"n_cell_sword": (rx, ry), "n_cell_staff": (rx, ry), ...}`` in
+    normalized client coordinates when the first N row is fully visible inside
+    the safe clickable viewport (badge y in 0.16..0.86), else ``None``.
+    """
+    import cv2
+    import numpy as np
+
+    w, h = frame.size
+    if w < 320 or h < 200:
+        return None
+    x0, x1 = int(round(0.36 * w)), int(round(0.92 * w))
+    y0, y1 = int(round(0.14 * h)), int(round(0.96 * h))
+    arr = np.asarray(frame.crop((x0, y0, x1, y1)).convert("RGB"), dtype=np.int16)
+    green = (
+        (arr[..., 1] > 110)
+        & ((arr[..., 1] - arr[..., 0]) > 20)
+        & ((arr[..., 1] - arr[..., 2]) > 20)
+    )
+    num, _labels, stats, centroids = cv2.connectedComponentsWithStats(
+        green.astype(np.uint8), connectivity=8
+    )
+
+    min_w, max_w = max(3, int(0.004 * w)), max(12, int(0.025 * w))
+    min_h, max_h = max(4, int(0.008 * h)), max(16, int(0.040 * h))
+    badges: list[tuple[float, float]] = []
+    for idx in range(1, num):
+        _bx, _by, bw, bh, area = [int(v) for v in stats[idx]]
+        if not (min_w <= bw <= max_w and min_h <= bh <= max_h):
+            continue
+        if area < max(6, int(0.00001 * w * h)):
+            continue
+        rx = (x0 + float(centroids[idx][0])) / w
+        ry = (y0 + float(centroids[idx][1])) / h
+        badges.append((rx, ry))
+
+    if len(badges) < 6:
+        return None
+
+    # Cluster badges into horizontal rows (within +-0.012h).
+    badges.sort(key=lambda p: p[1])
+    rows: list[list[tuple[float, float]]] = []
+    for pt in badges:
+        if rows and abs(pt[1] - rows[-1][0][1]) <= 0.014:
+            rows[-1].append(pt)
+        else:
+            rows.append([pt])
+
+    for row in rows:
+        if len(row) < 6:
+            continue
+        row.sort(key=lambda p: p[0])
+        # Deduplicate close fragments on the same badge
+        dedup: list[tuple[float, float]] = []
+        for pt in row:
+            if dedup and pt[0] - dedup[-1][0] < 0.025:
+                continue
+            dedup.append(pt)
+        if len(dedup) < 6:
+            continue
+        gaps = [
+            dedup[i + 1][0] - dedup[i][0]
+            for i in range(len(dedup) - 1)
+            if 0.048 <= dedup[i + 1][0] - dedup[i][0] <= 0.085
+        ]
+        if len(gaps) < 4:
+            continue
+        gaps.sort()
+        pitch = gaps[len(gaps) // 2]
+        # Verify col 0 sits in the expected left column band (around 0.429w)
+        col0_rx = dedup[0][0]
+        if not (0.39 <= col0_rx <= 0.47):
+            continue
+        badge_ry = sorted(p[1] for p in dedup)[len(dedup) // 2]
+        # Ensure the whole first N row card below the badge is inside the viewport
+        if not (0.16 <= badge_ry <= 0.86):
+            continue
+        sword_rx = round(col0_rx - 0.35 * pitch, 4)
+        staff_rx = round(col0_rx + 0.65 * pitch, 4)
+        card_ry = round(min(0.94, badge_ry + 0.030), 4)
+        return {
+            "n_cell_sword": (sword_rx, card_ry),
+            "n_cell_staff": (staff_rx, card_ry),
+            "badge_ry": round(badge_ry, 4),
+            "pitch_rx": round(pitch, 4),
+            "badge_count": len(dedup),
+        }
+    return None
+
+
+def grid_fingerprint(frame):
+    """Low-cost static thumbnail of ONLY the right-hand equipment grid.
+
+    Excludes the animated character portrait on the left (x < 0.36) so bottom
+    clamp detection is immune to idle breathing/sparkle animations.
+    """
+    import numpy as np
+
+    w, h = frame.size
+    crop = frame.crop((int(0.37 * w), int(0.14 * h), int(0.91 * w), int(0.92 * h)))
+    arr = np.asarray(crop.convert("L"), dtype=np.float32)
+    return arr[::8, ::8]
+
+
+def grid_moved(before, after, min_diff: float = 1.5) -> bool:
+    if before is None or after is None or before.shape != after.shape:
+        return True
+    return float(abs(after - before).mean()) >= min_diff
+
+
 class CraftDailyFlow:
     """Linear checkpoint runner: one ordered pass, bounded retries per step."""
 
@@ -256,14 +375,35 @@ class CraftDailyFlow:
         return False
 
     def _scroll_to_bottom(self) -> bool:
-        """Drive the grid to its end with a fixed overshoot.
+        """Scroll the craft list only until the green N row is visible (or bottom-clamped).
 
-        The list clamps at the bottom, so five long drags always land on the
-        same layout. Pixel-diffing instead would never settle: the page keeps
-        its idle animation running. The N-row cells below are only correct in
-        this clamped state, and a wrong cell is caught by the title check in
-        _open_detail before anything is spent.
+        When the driver exposes ``find_n_row()`` (live MCP driver), checks for
+        the green N badge row BEFORE every drag and stops immediately once it
+        is fully inside the viewport — typically 0-2 drags instead of a blind 5.
+        Falls back to 5 drags for minimal offline test drivers without visual
+        inspection.
         """
+        find_n = getattr(self.driver, "find_n_row", None)
+        grid_fp = getattr(self.driver, "grid_fingerprint", None)
+        drag_pause = getattr(self.driver, "drag_settle_seconds", self.driver.settle_seconds)
+
+        if callable(find_n):
+            if find_n() is not None:
+                return True
+            prev_fp = grid_fp() if callable(grid_fp) else None
+            for _ in range(5):
+                self.driver.drag_up()
+                self.steps.append("drag_up")
+                self.pause(drag_pause)
+                if find_n() is not None:
+                    return True
+                if callable(grid_fp):
+                    cur_fp = grid_fp()
+                    if not grid_moved(prev_fp, cur_fp):
+                        break
+                    prev_fp = cur_fp
+            return self._observe().get("page") == "list"
+
         for _ in range(5):
             if self._observe().get("page") != "list":
                 return False
@@ -366,6 +506,9 @@ class CraftDailyFlow:
                 self._click("back_detail")
                 if self._wait_page("list", budget=BUDGETS["back"]) is None:
                     return self._out(False, "list_not_confirmed", "back_to_list")
+                if callable(getattr(self.driver, "find_n_row", None)):
+                    if not self._scroll_to_bottom():
+                        return self._out(False, "list_not_scrolled", "back_to_list")
                 stage = "staff"
                 detail = self._open_detail("staff")
                 if detail is None:

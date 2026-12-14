@@ -39,6 +39,8 @@ CONDITION_KINDS = {
     "ocr_not_contains",
     "screen_dark",
     "screen_bright",
+    "template_match",
+    "template_not_match",
 }
 MATCH_MODES = {"contains", "exact", "best"}
 
@@ -246,6 +248,10 @@ def validate_condition(condition: Any) -> str:
         words = condition.get("texts", condition.get("text"))
         if words is None or (isinstance(words, str) and not words.strip()):
             raise ValueError(f"{kind} needs 'text' or 'texts'")
+    if kind in ("template_match", "template_not_match"):
+        name = condition.get("name", condition.get("template"))
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"{kind} needs a non-empty 'name'")
     return kind
 
 
@@ -258,6 +264,7 @@ def evaluate_condition(
     ocr_fn: Callable[..., list[dict[str, Any]]],
     width: int,
     height: int,
+    template_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Evaluate one declarative screen condition on one frame (pure)."""
     kind = validate_condition(condition)
@@ -278,13 +285,46 @@ def evaluate_condition(
         matched = moved if kind == "screen_changed" else (diff is not None and not moved)
         observation = "moved" if moved else "still"
         evidence.update({"diff": None if diff is None else round(diff, 3), "min_diff": round(min_diff, 3)})
+    elif kind in ("template_match", "template_not_match"):
+        if template_fn is None:
+            raise ValueError("template_fn is not configured for template_match conditions")
+        name = str(condition.get("name", condition.get("template"))).strip()
+        threshold = clamp_number(condition.get("threshold", 0.85), 0.1, 1.0, default=0.85)
+        reject_ambiguous = bool(condition.get("reject_ambiguous", False))
+        t_res = template_fn(
+            name,
+            frame,
+            roi=condition.get("roi"),
+            relative=bool(condition.get("relative", False)),
+            threshold=threshold,
+            reject_ambiguous=reject_ambiguous,
+        ) or {}
+        hit = bool(t_res.get("matched"))
+        matched = hit if kind == "template_match" else not hit
+        observation = f"{name}:{t_res.get('score', 0.0)}" if hit else f"no:{name}"
+        evidence.update({
+            "name": name,
+            "score": t_res.get("score"),
+            "threshold": threshold,
+            "reason": t_res.get("reason"),
+            "cx": t_res.get("cx"),
+            "cy": t_res.get("cy"),
+            "elapsed_ms": t_res.get("elapsed_ms"),
+        })
     elif kind.startswith("ocr_"):
         scale = clamp_number(condition.get("scale", 1.0), 1.0, 4.0, default=1.0)
         border = int(clamp_number(condition.get("border", 0), 0, 64, default=0))
         min_score = clamp_number(condition.get("min_score", 0.6), 0.0, 1.0, default=0.6)
         mode = str(condition.get("match", "contains")).lower()
+        rec_only = bool(condition.get("rec_only", False))
         crop, origin = crop_frame(frame, roi)
-        boxes = ocr_fn(crop, origin=origin, scale=scale, border=border) or []
+        if rec_only:
+            try:
+                boxes = ocr_fn(crop, origin=origin, scale=scale, border=border, rec_only=True) or []
+            except TypeError:
+                boxes = ocr_fn(crop, origin=origin, scale=scale, border=border) or []
+        else:
+            boxes = ocr_fn(crop, origin=origin, scale=scale, border=border) or []
         matches = match_boxes(
             boxes,
             condition.get("texts", condition.get("text")),
@@ -297,6 +337,7 @@ def evaluate_condition(
         evidence.update({
             "box_count": len(boxes), "match_count": len(matches),
             "matches": matches[:3], "scale": scale, "border": border,
+            "rec_only": rec_only,
         })
     else:  # screen_dark / screen_bright
         p95 = frame_p95(frame, roi)
@@ -326,9 +367,14 @@ class Evaluator:
     """Owns the baseline frame, motion watch and observation history."""
 
     def __init__(self, grab: Callable[[], Any], ocr_fn: Callable[..., list[dict[str, Any]]],
-                 width: int, height: int, baseline: Any = None):
+                 width: int, height: int, baseline: Any = None,
+                 template_fn: Callable[..., dict[str, Any]] | None = None,
+                 skip_unchanged_ocr: bool = False,
+                 unchanged_ocr_diff: float = 0.8,
+                 on_ocr_skip: Callable[[], None] | None = None):
         self.grab = grab
         self.ocr_fn = ocr_fn
+        self.template_fn = template_fn
         self.width = int(width)
         self.height = int(height)
         self.baseline = baseline if baseline is not None else grab()
@@ -338,16 +384,63 @@ class Evaluator:
         self.observations: list[str] = []
         self.last_diff = 0.0
         self.moving = False
+        self.skip_unchanged_ocr = bool(skip_unchanged_ocr)
+        self.unchanged_ocr_diff = float(unchanged_ocr_diff)
+        self._on_ocr_skip = on_ocr_skip
+        self._ocr_cache: dict[tuple[Any, ...], tuple[Any, list[dict[str, Any]]]] = {}
 
-    def read(self, condition: dict[str, Any]) -> tuple[dict[str, Any], Any]:
+    def _roi_fingerprint(self, crop: Any):
+        """A 1/4 grey thumbnail for fast unchanged-ROI detection (catches small text flips)."""
+        import numpy as np
+
+        if crop is None:
+            return None
+        if hasattr(crop, "convert"):
+            array = np.asarray(crop.convert("L"), dtype=np.float32)
+        else:
+            array = np.asarray(crop, dtype=np.float32)
+            if array.ndim == 3:
+                array = array[..., :3].mean(axis=2)
+        step = 4 if min(array.shape[:2]) >= 32 else 2
+        return array[::step, ::step]
+
+    def _cached_ocr(self, crop: Any, *, origin=(0, 0), scale=1.0, border=0, rec_only=False):
+        key = (origin, round(float(scale), 3), int(border), bool(rec_only), getattr(crop, "size", None))
+        thumb = self._roi_fingerprint(crop)
+        cached = self._ocr_cache.get(key)
+        if cached is not None and thumb is not None:
+            prev_thumb, prev_boxes = cached
+            if prev_thumb.shape == thumb.shape:
+                delta = abs(thumb - prev_thumb)
+                mean_diff = float(delta.mean())
+                max_diff = float(delta.max()) if delta.size else 0.0
+                if mean_diff < self.unchanged_ocr_diff and max_diff < 12.0:
+                    if self._on_ocr_skip is not None:
+                        self._on_ocr_skip()
+                    return prev_boxes
+        if rec_only:
+            try:
+                boxes = self.ocr_fn(crop, origin=origin, scale=scale, border=border, rec_only=True) or []
+            except TypeError:
+                boxes = self.ocr_fn(crop, origin=origin, scale=scale, border=border) or []
+        else:
+            boxes = self.ocr_fn(crop, origin=origin, scale=scale, border=border) or []
+        if thumb is not None:
+            self._ocr_cache[key] = (thumb, boxes)
+        return boxes
+
+    def read(self, condition: dict[str, Any], *, allow_ocr_cache: bool = True) -> tuple[dict[str, Any], Any]:
         frame = self.grab()
         picture = scene(frame)
         diff = _scene_diff(self._previous_scene, picture)
         self.last_diff = 0.0 if diff is None else round(diff, 3)
         self.moving = diff is not None and diff >= SCENE_MOVE_MIN_DIFF
+        use_cache = self.skip_unchanged_ocr and allow_ocr_cache
         result = evaluate_condition(
             condition, frame=frame, baseline=self.baseline, previous=self.previous,
-            ocr_fn=self.ocr_fn, width=self.width, height=self.height,
+            ocr_fn=self._cached_ocr if use_cache else self.ocr_fn,
+            width=self.width, height=self.height,
+            template_fn=self.template_fn,
         )
         self.previous = frame
         self._previous_scene = picture
@@ -507,7 +600,7 @@ def run_wait_until_stable(
         }
 
     while True:
-        check, _frame = ev.read(condition)
+        check, _frame = ev.read(condition, allow_ocr_cache=False)
         last = check
         streak = streak + 1 if check["matched"] else 0
         if streak >= required:
@@ -555,7 +648,7 @@ def run_guard_action(
         }
 
     for index, item in enumerate(guards):
-        check, _frame = ev.read(item)
+        check, _frame = ev.read(item, allow_ocr_cache=False)
         last = check
         results.append({
             "index": int(index), "kind": check["kind"],

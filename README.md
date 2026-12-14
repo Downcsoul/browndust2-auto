@@ -9,7 +9,7 @@
 | 层 | 位置 | 作用 |
 |---|---|---|
 | **知识层** | `.agents/skills/browndust2-control/SKILL.md` | 写清「哪个页面、点哪里、怎么确认成功了」，是玩法规则 |
-| **动作层** | `mcp_server/` | 本地 MCP 服务，31 个工具：截屏、点击、OCR、走位、以及组装好的日常任务 |
+| **动作层** | `mcp_server/` | 本地 MCP 服务，37 个工具：抓屏、键鼠、OCR、快慢双系统、走位及组装好的日常任务 |
 
 玩法细节全在 `SKILL.md` 里，README 只讲**怎么装、能干什么、哪里还没做完**。
 
@@ -76,6 +76,28 @@
 
 ---
 
+## 快慢双系统 & 底层提速（无独显 CPU/核显适配）
+
+项目已升级为**系统 1（本地极速路径）+ 系统 2（云端 VLM 接管）**双层协作架构，专为普通无独显笔记本（实测 Ryzen 7 8845H + 16 GB 内存，本地零 VLM 显存占用）调优：
+
+* **系统 1（本地快速路径，毫秒级）**：
+  * **窗口定向抓屏（`fast_vision.py`）**：优先用 Win32 DWM `PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT)` 按 `hwnd` 定向抓游戏客户区，降低弹窗遮挡抓错窗的风险；首次自动探测，不支持时透明回退 `BitBlt` → `ImageGrab`。
+  * **纯 Win32 `SendInput` 键鼠（`win_input.py`）**：彻底移除 `pyautogui` 及其 0.1s 默认 `PAUSE` 延迟，点击带 20ms 帧安全按压、60Hz 缓出平滑拖拽、全量键盘硬件扫描码。
+  * **CPU 调优 RapidOCR（`FastOcrEngine`）**：修复默认 `det_limit_type='min'` 将 2560×320 宽带放大到 5888×736 的性能黑洞（单带 OCR 从 ~1045ms 降至 ~126ms），提供 ~12ms `rec_only` 单行小框识别，以及 `screen_ops.py` 轮询中未变化帧跳过重复 OCR。
+  * **本机自学习模板库（`TemplateStore`）**：存在 `.local_cache/`（已 gitignore，仓库依然零游戏素材），多尺度 OpenCV 匹配约 10~20ms。
+* **系统 2（云端 VLM 脱困与反哺，`dual_system.py`）**：
+  * 常规路径遇到漂移弹窗 `×`、金环、未知页面时，通过 `inspect_bd2_for_vlm` 一次返回压缩标框图（1280px JPEG + 0.1 比例网格 + Set-of-Mark 文字/高对比图标候选框）与完整客户区坐标清单。
+  * 系统 2 定位到复现控件后，可调用 `learn_bd2_template` 反哺给系统 1，后续直接毫秒级命中。
+
+| 新增双系统工具 | 作用 |
+|---|---|
+| `smart_locate_bd2` | 快慢路由：先试本地模板 → 再试调优 OCR → 未命中返回 `needs_system2` 升级提示 |
+| `inspect_bd2_for_vlm` | 系统 2 视觉接管：返回带坐标网格与 `#1/#2` Set-of-Mark 的紧凑 JPEG + 精确坐标清单 |
+| `learn_bd2_template` / `match_bd2_template` / `list_bd2_templates` | 管理本机 `.local_cache/` 灰度模板缓存（系统 2 教系统 1） |
+| `get_bd2_perf_stats` | 查看抓屏后端命中、OCR 耗时/跳过次数、模板命中率与系统 2 升级统计 |
+
+---
+
 ## 其他已跑通的日常
 
 | 任务 | 工具 | 说明 |
@@ -83,7 +105,7 @@
 | 镜中之战自动战斗 | `open_pvp_auto_settings_bd2` | 只到设置弹窗，**战斗开始必须你明确下令** |
 | 公会签到 | `daily_guild_checkin_bd2` | 进公会 → 自动签到 → 回前台 |
 | 我的小屋 | `daily_house_bd2` | 进小屋 → 领 → 回前台 |
-| 装备制作 | `daily_equip_craft_bd2` | 铁剑 MAX≥2000 用铁剑，否则法杖 |
+| 装备制作 | `daily_equip_craft_bd2` | 右侧网格绿色 `N` 角标实时检出即停拖，铁剑 MAX≥2000 用铁剑，否则法杖 |
 | 每日精炼 | `daily_refine_bd2` | 星标筛选 → 连续精炼 |
 | 每日结算 | `daily_settlement_bd2` | 哥布林遗迹 + 圣石洞穴点 MAX |
 | 最小圣石查询 | `find_least_stone_bd2` | 只读不花钱，停在圣石洞穴页 |
@@ -157,8 +179,11 @@ OCR 用的是 `rapidocr-onnxruntime`，**首次加载会解压模型**，第一�
 .
 ├── .agents/skills/browndust2-control/SKILL.md   # 知识层：玩法规则（唯一真源）
 ├── mcp_server/
-│   ├── server.py                 # MCP 入口，31 个工具
-│   ├── screen_ops.py             # 声明式「条件→动作」闭环
+│   ├── server.py                 # MCP 入口，37 个工具
+│   ├── fast_vision.py            # 系统 1：PrintWindow/BitBlt 抓屏、CPU 调优 OCR、本机模板缓存
+│   ├── dual_system.py            # 快慢双系统路由与系统 2 Set-of-Mark 标框图生成
+│   ├── win_input.py              # 纯 Win32 SendInput 鼠标/键盘硬件扫描码后端
+│   ├── screen_ops.py             # 声明式「条件→动作」闭环（支持 template_match / 跳过静态帧 OCR）
 │   ├── daily_game_io.py          # 可注入 IO，让日常逻辑能离线测
 │   ├── pvp_auto_entry.py / guild_daily.py / craft_daily.py / refine_daily.py
 │   ├── daily_home_gacha.py / settlement_daily.py / stone_least.py
