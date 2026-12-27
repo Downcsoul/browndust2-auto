@@ -291,7 +291,7 @@ class GameIO:
         return (box.point, box.rect) if box else None
 
     @staticmethod
-    def _same_image(before, after, point, rect, skip=False, boxes=()):
+    def _same_image(before, after, point, rect, skip=False, boxes=(), *, relaxed=False):
         """比对点击点邻域 + 本帧 OCR 文字框内部，二者都须保持不变。
 
         boxes 是归一化 rect 序列（页面身份证据）。文字消失 / 被弹窗遮挡 /
@@ -299,7 +299,8 @@ class GameIO:
         变化时不误拒。没有身份证据时一律不放行。
         """
         x, y = point
-        target = (max(0, x - .035), max(0, y - .035), min(1, x + .035), min(1, y + .035))
+        pad = .024 if relaxed else .035
+        target = (max(0, x - pad), max(0, y - pad), min(1, x + pad), min(1, y + pad))
         if rect:
             target = (max(0, min(target[0], rect[0] - .01)), max(0, min(target[1], rect[1] - .01)),
                       min(1, max(target[2], rect[2] + .01)), min(1, max(target[3], rect[3] + .01)))
@@ -308,6 +309,10 @@ class GameIO:
             if not boxes:
                 return False
             regions.extend((region, False) for region in boxes)
+        target_mean = 15 if relaxed else 5
+        target_changed = .12 if relaxed else .04
+        box_mean = 14 if relaxed else 8
+        box_changed = .12 if relaxed else .08
         for region, is_target in regions:
             crop = _pixels(region, before.size)
             diff = ImageChops.difference(before.crop(crop), after.crop(crop))
@@ -315,8 +320,8 @@ class GameIO:
             delta = ImageChops.lighter(ImageChops.lighter(bands[0], bands[1]), bands[2])
             histogram = delta.histogram()
             changed = sum(histogram[25:]) / (delta.width * delta.height)
-            if (ImageStat.Stat(delta).mean[0] > (5 if is_target else 8)
-                    or changed > (.04 if is_target else .08)):
+            if (ImageStat.Stat(delta).mean[0] > (target_mean if is_target else box_mean)
+                    or changed > (target_changed if is_target else box_changed)):
                 return False
         return True
 
@@ -363,6 +368,21 @@ class GameIO:
             if target is None or tuple(point) != target[0]:
                 raise ValueError("unauthorized_target")
             # 两次新截图都比较像素；最后一次截图后只做门禁和时限检查，不再 OCR 或暂停。
+            # 非消费的前台/小屋导航仅比对页面身份文字框（前台顶部 HOME_KEYS /
+            # 小屋控制标签），避免前台立绘与活动轮播横幅动画把整屏 OCR 框触发误拒。
+            relaxed = name in ("enter_house", "leave_house")
+            if name == "enter_house":
+                guard_boxes = [
+                    b.rect for b in cached.frame.boxes
+                    if b.text in HOME_KEYS and protocol._top(b.point)
+                ] or [b.rect for b in cached.frame.boxes]
+            elif name == "leave_house":
+                guard_boxes = [
+                    b.rect for b in cached.frame.boxes
+                    if b.text in ("我的小屋", *ROOM_KEYS)
+                ] or [b.rect for b in cached.frame.boxes]
+            else:
+                guard_boxes = [b.rect for b in cached.frame.boxes]
             for _ in range(2):
                 self._check_time(deadline)
                 image, identity, foreground = self._snapshot()
@@ -372,8 +392,8 @@ class GameIO:
                 if not foreground:
                     raise ValueError("window_not_foreground")
                 if not self._same_image(cached.image, image, point, target[1],
-                                        name == "skip",
-                                        [b.rect for b in cached.frame.boxes]):
+                                        name == "skip", guard_boxes,
+                                        relaxed=relaxed):
                     raise ValueError("image_changed")
             self._check_time(min(deadline, valid_until))
             cached.used = True

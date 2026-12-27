@@ -46,10 +46,10 @@ POINTS = {
     "sort": (0.9293, 0.0896),
     "back": (0.0262, 0.0465),
     "detail_back": (0.0938, 0.0305),
-    "detail_refine": (0.7094, 0.6799),
+    "detail_refine": (0.7098, 0.7168),
     "cont_refine": (0.6769, 0.9313),
     "repeat_mid": (0.5019, 0.4556),
-    "target_plus": (0.6754, 0.6285),
+    "target_plus": (0.6738, 0.6491),
     "dialog_refine": (0.5418, 0.7708),
     "dialog_cancel": (0.4195, 0.7715),
     "result_confirm": (0.5000, 0.7104),
@@ -351,20 +351,36 @@ class RefineDailyFlow:
             self.driver.click_cell(cell[0], cell[1])
             self.steps.append(f"cell({cell[0]},{cell[1]})")
             if self._wait_page("detail", budget=BUDGETS["pick_cell"]) is None:
-                return self._out(False, "detail_not_confirmed", stage)
+                if self._observe().get("page") == "equipment":
+                    self.driver.click_cell(cell[0], cell[1])
+                    self.steps.append(f"cell({cell[0]},{cell[1]})")
+                    if self._wait_page("detail", budget=BUDGETS["pick_cell"]) is None:
+                        return self._out(False, "detail_not_confirmed", stage)
+                else:
+                    return self._out(False, "detail_not_confirmed", stage)
 
             stage = "open_refine"
             self.pause(self.driver.settle_seconds)
             self._click("detail_refine")
             if self._wait_page("refine", budget=BUDGETS["open_refine"]) is None:
-                return self._out(False, "refine_page_not_confirmed", stage)
+                if self._observe().get("page") == "detail":
+                    self._click("detail_refine")
+                    if self._wait_page("refine", budget=BUDGETS["open_refine"]) is None:
+                        return self._out(False, "refine_page_not_confirmed", stage)
+                else:
+                    return self._out(False, "refine_page_not_confirmed", stage)
 
             stage = "open_settings"
             # 页面刚切过来就点会被吞掉（实测过一次直接弹回前台），先停一拍。
             self.pause(max(0.8, self.driver.settle_seconds))
             self._click("cont_refine")
             if self._wait_page("settings", budget=BUDGETS["open_settings"]) is None:
-                return self._out(False, "settings_not_confirmed", stage)
+                if self._observe().get("page") == "refine":
+                    self._click("cont_refine")
+                    if self._wait_page("settings", budget=BUDGETS["open_settings"]) is None:
+                        return self._out(False, "settings_not_confirmed", stage)
+                else:
+                    return self._out(False, "settings_not_confirmed", stage)
 
             stage = "repeat"
             if not self._set_repeat():

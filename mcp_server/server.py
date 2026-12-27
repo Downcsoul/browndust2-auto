@@ -2277,13 +2277,23 @@ def _collect_travel_town(ctx: dict[str, Any], position: int = 1) -> dict[str, An
             "message": "No numbered marker and no gold ring on this page.",
         }
     win_input.click(ctx["left"] + ring["center"]["x"], ctx["top"] + ring["center"]["y"])
-    for _ in range(10):
+    for _ in range(12):
         time.sleep(0.6)
         img, _rgb = _collect_grab(ctx)
         title = _teleport_map_text(
             img, ctx["width"], ctx["height"], TELEPORT_MAP_TITLE_REGION
         )
         if "移动魔法阵" not in title:
+            # Wait out black fade-out / fade-in frames before checking on_pad,
+            # matching teleport_map_go_bd2 (avoids town_not_on_circle false negatives).
+            for _ in range(10):
+                img2, rgb2 = _collect_grab(ctx)
+                import numpy as _np
+                gray_p95 = float(_np.percentile(rgb2.mean(axis=2), 95))
+                if gray_p95 >= 40.0:
+                    time.sleep(0.45)
+                    break
+                time.sleep(0.45)
             return {
                 "ok": True,
                 "reason": "travelled",
@@ -2423,18 +2433,24 @@ def _collect_turn_once(ctx: dict[str, Any], page: dict[str, Any], direction: str
     A page that does not change means the row ended on that side (the arrows are
     dead at both ends), which is the only reliable "edge" test: the pill row's
     index is off by one on some pages (剧情3's town page read index 2 with no
-    left arrow on screen).
+    left arrow on screen). Retries once when unchanged to tolerate a swallowed
+    click or slow page transition before concluding the row ended.
     """
     fx, fy = COLLECT_MAP_ARROW_RIGHT if direction == "right" else COLLECT_MAP_ARROW_LEFT
-    win_input.click(ctx["left"] + int(ctx["width"] * fx), ctx["top"] + int(ctx["height"] * fy))
-    time.sleep(0.55)
-    after = _collect_page(ctx)
-    same = (
-        after["page_index"] == page["page_index"]
-        and after["page_label"] == page["page_label"]
-        and len(after["markers"]) == len(page["markers"])
-    )
-    return None if same else after
+    px = ctx["left"] + int(ctx["width"] * fx)
+    py = ctx["top"] + int(ctx["height"] * fy)
+    for attempt in range(2):
+        win_input.click(px, py)
+        time.sleep(0.55 if attempt == 0 else 0.75)
+        after = _collect_page(ctx)
+        same = (
+            after["page_index"] == page["page_index"]
+            and after["page_label"] == page["page_label"]
+            and len(after["markers"]) == len(page["markers"])
+        )
+        if not same:
+            return after
+    return None
 
 
 def _collect_scan_pages(ctx: dict[str, Any]) -> dict[str, Any]:
@@ -2866,17 +2882,50 @@ def collect_map_bd2(timeout: float = 240.0, dry_run: bool = False) -> dict[str, 
     if not on_pad:
         return fail("town_not_on_circle", stage="return", settle=settle)
 
+    all_skill_results = [
+        entry
+        for m_info in maps.values()
+        for entry in (m_info.get("skills") or [])
+    ]
+    used_count = sum(1 for s in all_skill_results if s.get("used"))
+    skipped_dark_count = sum(
+        1 for s in all_skill_results
+        if not s.get("pressed") and s.get("state") == "dark"
+    )
+    absorb_summon_used = sum(
+        1 for s in all_skill_results
+        if s.get("used") and s.get("slot") in (COLLECT_SLOT_ABSORB, COLLECT_SLOT_SUMMON)
+    )
+    if used_count == 0:
+        done_reason = "already_collected"
+        done_msg = (
+            "All collection slots (吸收/召集/制服) were already dark across town, "
+            "battle I and battle II — nothing was consumed."
+        )
+    elif absorb_summon_used == 0:
+        done_reason = "weekly_already_collected"
+        done_msg = (
+            "All weekly 吸收/召集 slots were already dark (cassette already collected "
+            "this week); only daily slots were used."
+        )
+    else:
+        done_reason = "collect_complete"
+        done_msg = (
+            "Collected the safe town, battle I and battle II, then travelled back "
+            "to the safe town's circle."
+        )
+
     return {
         "ok": True,
-        "reason": "collect_complete",
+        "reason": done_reason,
+        "used_count": used_count,
+        "skipped_dark_count": skipped_dark_count,
+        "absorb_summon_used": absorb_summon_used,
         "steps": steps,
         "maps": maps,
         "on_pad": on_pad,
         "dry_run": False,
-        "message": (
-            "Collected the safe town, battle I and battle II, then travelled back "
-            "to the safe town's circle."
-        ),
+        "message": done_msg,
     }
 
 
@@ -2919,7 +2968,7 @@ def _screen_act(ctx: dict[str, Any], action: dict[str, Any]) -> None:
     elif kind == "drag":
         x1, y1 = _screen_point(ctx, action["x1"], action["y1"])
         x2, y2 = _screen_point(ctx, action["x2"], action["y2"])
-        win_input.drag(x1, y1, x2, y2, duration=action["duration"])
+        win_input.drag(x1, y1, x2, y2, duration=float(action.get("duration", 0.6)))
     else:
         raise ValueError(f"unsupported action {kind!r}")
 
@@ -3467,11 +3516,39 @@ def open_pvp_auto_settings_bd2(timeout: float = 180.0, dry_run: bool = False) ->
             x1, y1 = round(0.72 * w), round(0.81 * h)
             centre = _cassette_ocr(frame.crop((x0, y0, x1, y1)), origin=(x0, y0))
             page = entry.classify(cheap + [box["raw"] for box in centre])
+        notice_boxes: list[dict[str, Any]] = []
+        if page == "unknown":
+            # Check for season settlement / rank-change entry interruptions.
+            nx0, ny0 = round(0.15 * w), round(0.15 * h)
+            nx1, ny1 = round(0.85 * w), round(0.98 * h)
+            notice_boxes = _cassette_ocr(
+                frame.crop((nx0, ny0, nx1, ny1)), origin=(nx0, ny0)
+            ) or []
+            page = entry.classify(cheap + [box["raw"] for box in notice_boxes])
 
         obs: dict[str, Any] = {"page": page, "client_size": [w, h]}
         if page == "home":
             obs["action"] = {"kind": "click", "tag": "open_collection",
                              "x": 0.882, "y": 0.872}
+        elif page == "pvp_notice":
+            confirm_hits = [
+                box for box in (notice_boxes + bottom)
+                if entry.norm(box.get("raw", "")) in ("确认", "关闭")
+            ]
+            if confirm_hits:
+                # Pick the lowest confirm/close button on the overlay.
+                btn = max(confirm_hits, key=lambda b: float(b["cy"]))
+                obs["action"] = {
+                    "kind": "click",
+                    "tag": "dismiss_pvp_notice",
+                    "x": round(float(btn["cx"]) / w, 4),
+                    "y": round(float(btn["cy"]) / h, 4),
+                }
+            else:
+                obs["action"] = {
+                    "kind": "wait",
+                    "reason": "pvp_notice_no_confirm_button",
+                }
         elif page == "tavern":
             obs["action"] = {"kind": "hold_a_s", "tag": "walk_to_pre_battle"}
         elif page == "pre_battle":
@@ -4061,6 +4138,7 @@ def daily_settlement_bd2(
             scaled["y1"] = round(action["y1"] * h)
             scaled["x2"] = round(action["x2"] * w)
             scaled["y2"] = round(action["y2"] * h)
+            scaled["duration"] = float(action.get("duration", 0.6))
         _screen_act(ctx, scaled)
         return {"performed": True}
 
@@ -4135,6 +4213,9 @@ class _CraftDriver:
     def _grab(self):
         ctx = _screen_open()
         return ctx, _screen_grab(ctx)
+
+    def clear_dynamic_points(self) -> None:
+        self._dynamic_points.clear()
 
     def find_n_row(self) -> dict[str, Any] | None:
         _ctx, frame = self._grab()
@@ -4221,7 +4302,8 @@ class _CraftDriver:
 
 @mcp.tool()
 def daily_equip_craft_bd2(timeout: float = 300.0, dry_run: bool = False,
-                          stop_before_enhance: bool = False) -> dict[str, Any]:
+                          stop_before_enhance: bool = False,
+                          force: bool = False) -> dict[str, Any]:
     """Run the daily equipment craft in ONE local call (taught 2026-12-01).
 
     Front page -> 背包 -> 头盔 -> 装备 -> 装备制作 -> scroll the list to its
@@ -4237,6 +4319,9 @@ def daily_equip_craft_bd2(timeout: float = 300.0, dry_run: bool = False,
     touched. dry_run reports one observation and sends no
     input; stop_before_enhance stops right after the settings are verified so
     the run can be inspected without spending gold.
+
+    Running a second consuming craft on the same game day is refused via
+    ``.daily_state.json`` (UTC+8 date) unless ``force=True``.
     """
     try:
         import craft_daily as flow
@@ -4250,13 +4335,39 @@ def daily_equip_craft_bd2(timeout: float = 300.0, dry_run: bool = False,
     except (GameWindowNotFound, RuntimeError) as exc:
         return _screen_unavailable(exc)
 
+    if not dry_run and not stop_before_enhance and not force:
+        try:
+            import daily_marker as _marker
+        except ImportError:
+            import sys as _sys
+            _sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import daily_marker as _marker
+        already = _marker.done("equip_craft")
+        if already:
+            return {
+                "ok": False,
+                "reason": "already_ran_today",
+                "ran_at": already,
+                "date": _marker.today(),
+                "message": "每日装备制作今天已经跑过了；确实要再跑一次就传 force=True。",
+            }
+
     driver = _CraftDriver(flow)
     if dry_run:
         return {"ok": True, "reason": "dry_run", "observation": driver.observe()}
 
-    return flow.CraftDailyFlow(
+    result = flow.CraftDailyFlow(
         driver, timeout=timeout, stop_before_enhance=stop_before_enhance
     ).run()
+    if result.get("enhance_pressed"):
+        try:
+            import daily_marker as _marker
+        except ImportError:
+            import sys as _sys
+            _sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import daily_marker as _marker
+        result["marker"] = _marker.mark("equip_craft")
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -4273,7 +4384,7 @@ _REFINE_REGIONS = {
     "sort": (0.72, 0.05, 0.28, 0.60),
     "dialog": (0.28, 0.20, 0.45, 0.60),
     "mid": (0.10, 0.28, 0.42, 0.42),
-    "buttons": (0.55, 0.62, 0.30, 0.10),
+    "buttons": (0.55, 0.60, 0.30, 0.18),
 }
 
 # 装备网格：8 列 x 6 行，格子 168px；首格左上角 (962,202)，星标在格内
@@ -4320,6 +4431,7 @@ class _RefineDriver:
     def __init__(self, flow):
         self.flow = flow
         self._last_frame = None
+        self._dynamic_points: dict[str, tuple[float, float]] = {}
 
     # -- capture ------------------------------------------------------------
     def _grab(self):
@@ -4425,6 +4537,16 @@ class _RefineDriver:
             obs["target_text"] = _refine_read_value(dlg, "分")
         if page == "detail":
             obs["title"] = "".join(str(b.get("raw", "")) for b in boxes.get("mid", []))
+            refine_btn = next(
+                (b for b in boxes.get("buttons", [])
+                 if self.flow.norm(b.get("raw", "")) == "精炼"),
+                None,
+            )
+            if refine_btn is not None:
+                self._dynamic_points["detail_refine"] = (
+                    round(float(refine_btn["cx"]) / w, 4),
+                    round(float(refine_btn["cy"]) / h, 4),
+                )
         if page in ("equipment", "sort"):
             # 排序菜单是覆盖层：菜单开着时网格仍然可读、可点，星标照常检测。
             obs["starred"] = self._starred_cells(frame)
@@ -4443,7 +4565,7 @@ class _RefineDriver:
 
     # -- inputs -------------------------------------------------------------
     def click(self, name: str) -> None:
-        nx, ny = self.flow.POINTS[name]
+        nx, ny = self._dynamic_points.get(name, self.flow.POINTS[name])
         if name == "dialog_refine":
             # 唯一花钱的按钮：按下去之前重读整页，页面对不上就不点。
             if self.observe().get("page") != "settings":
@@ -4492,7 +4614,8 @@ class _RefineDriver:
 
 @mcp.tool()
 def daily_refine_bd2(timeout: float = 420.0, dry_run: bool = False,
-                     stop_before_refine: bool = False) -> dict[str, Any]:
+                     stop_before_refine: bool = False,
+                     force: bool = False) -> dict[str, Any]:
     """Run the daily refine in ONE local call (taught 2026-12-06).
 
     Front page -> 背包 -> 头盔 -> 装备页 -> the star button at the top right
@@ -4511,7 +4634,8 @@ def daily_refine_bd2(timeout: float = 420.0, dry_run: bool = False,
 
     dry_run reports one observation and sends no input; stop_before_refine
     stops right after the settings are verified so the dialog can be inspected
-    without spending gold.
+    without spending gold. Running a second consuming refine on the same game
+    day is refused via ``.daily_state.json`` (UTC+8 date) unless ``force=True``.
     """
     try:
         import refine_daily as flow
@@ -4525,13 +4649,280 @@ def daily_refine_bd2(timeout: float = 420.0, dry_run: bool = False,
     except (GameWindowNotFound, RuntimeError) as exc:
         return _screen_unavailable(exc)
 
+    if not dry_run and not stop_before_refine and not force:
+        try:
+            import daily_marker as _marker
+        except ImportError:
+            import sys as _sys
+            _sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import daily_marker as _marker
+        already = _marker.done("refine")
+        if already:
+            return {
+                "ok": False,
+                "reason": "already_ran_today",
+                "ran_at": already,
+                "date": _marker.today(),
+                "message": "每日精炼今天已经跑过了；确实要再跑一次就传 force=True。",
+            }
+
     driver = _RefineDriver(flow)
     if dry_run:
         return {"ok": True, "reason": "dry_run", "observation": driver.observe()}
 
-    return flow.RefineDailyFlow(
+    result = flow.RefineDailyFlow(
         driver, timeout=timeout, stop_before_refine=stop_before_refine
     ).run()
+    if result.get("refine_pressed"):
+        try:
+            import daily_marker as _marker
+        except ImportError:
+            import sys as _sys
+            _sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import daily_marker as _marker
+        result["marker"] = _marker.mark("refine")
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Daily event Challenge 15 quick-battle (魔兽日常, taught 2026-12-27).
+# front -> 魔兽追踪者解锁 -> 挑战战斗 -> 校验 挑战战斗15 且 快速战斗 亮起
+# -> 快速战斗 -> MAX -> 战斗 -> 关闭 REWARD -> back x2 -> front.
+# Pure decision logic: event_challenge_daily.py.
+# ---------------------------------------------------------------------------
+
+_EVENT_CHALLENGE_REGIONS = {
+    "top": (0.00, 0.00, 1.00, 0.22),
+    "banner": (0.76, 0.58, 0.22, 0.28),
+    "hub_bottom": (0.18, 0.72, 0.66, 0.24),
+    "stage_title": (0.38, 0.10, 0.34, 0.12),
+    "challenge_btns": (0.38, 0.85, 0.58, 0.13),
+    "modal": (0.25, 0.20, 0.50, 0.62),
+    "reward": (0.30, 0.24, 0.40, 0.72),
+}
+
+
+def _event_ocr(frame, name: str) -> list[dict[str, Any]]:
+    w, h = frame.size
+    x, y, rw, rh = _EVENT_CHALLENGE_REGIONS[name]
+    box = (round(x * w), round(y * h), round((x + rw) * w), round((y + rh) * h))
+    return _cassette_ocr(frame.crop(box), origin=(box[0], box[1])) or []
+
+
+class _EventChallengeDriver:
+    """Supplies event_challenge_daily.EventChallengeFlow with observations and inputs."""
+
+    settle_seconds = 1.2
+
+    def __init__(self, flow):
+        self.flow = flow
+        self._dynamic_points: dict[str, tuple[float, float]] = {}
+
+    def _grab(self):
+        ctx = _screen_open()
+        return ctx, _screen_grab(ctx)
+
+    def _quick_battle_lit(self, frame, btn_box: dict[str, Any] | None) -> bool:
+        import numpy as np
+
+        w, h = frame.size
+        if btn_box is not None:
+            cx, cy = float(btn_box["cx"]), float(btn_box["cy"])
+            x0 = max(0, int(cx - 0.055 * w))
+            x1 = min(w, int(cx + 0.055 * w))
+            y0 = max(0, int(cy - 0.022 * h))
+            y1 = min(h, int(cy + 0.022 * h))
+        else:
+            x0, x1 = round(0.54 * w), round(0.66 * w)
+            y0, y1 = round(0.895 * h), round(0.945 * h)
+        arr = np.asarray(frame.crop((x0, y0, x1, y1)).convert("RGB"), dtype=np.float32)
+        if arr.size == 0:
+            return False
+        # Verified 2026-12-27 on 2560x1476: lit pill p75_luma ≈ 216.7,
+        # greyed/disabled pill p75_luma ≈ 28.3.
+        return float(np.percentile(arr.mean(axis=2), 75)) >= 150.0
+
+    def observe(self) -> dict[str, Any]:
+        _ctx, frame = self._grab()
+        w, h = frame.size
+        top = _event_ocr(frame, "top")
+        texts = [str(b.get("raw", "")) for b in top]
+        page = self.flow.classify(texts)
+
+        # Check overlay / hub / challenge regions depending on what top read.
+        modal_boxes: list[dict[str, Any]] = []
+        reward_boxes: list[dict[str, Any]] = []
+        hub_boxes: list[dict[str, Any]] = []
+        btn_boxes: list[dict[str, Any]] = []
+
+        if page != "front":
+            modal_boxes = _event_ocr(frame, "modal")
+            texts_modal = texts + [str(b.get("raw", "")) for b in modal_boxes]
+            p2 = self.flow.classify(texts_modal)
+            if p2 in ("reward", "quick_modal"):
+                page = p2
+            else:
+                reward_boxes = _event_ocr(frame, "reward")
+                p3 = self.flow.classify(texts_modal + [str(b.get("raw", "")) for b in reward_boxes])
+                if p3 == "reward":
+                    page = "reward"
+
+        if page in ("unknown", "challenge"):
+            hub_boxes = _event_ocr(frame, "hub_bottom")
+            p_hub = self.flow.classify(texts + [str(b.get("raw", "")) for b in hub_boxes])
+            if p_hub == "event_hub":
+                page = "event_hub"
+
+        obs: dict[str, Any] = {
+            "page": page,
+            "client_size": [w, h],
+            "ap": self.flow.parse_ap([str(b.get("raw", "")) for b in top]),
+        }
+
+        if page == "front":
+            banner_boxes = _event_ocr(frame, "banner")
+            hit = next(
+                (b for b in banner_boxes
+                 if any(k in str(b.get("raw", "")) for k in ("魔兽追踪", "魔兽", "追踪者", "解锁"))),
+                None,
+            )
+            obs["has_event_banner"] = hit is not None
+            if hit is not None:
+                self._dynamic_points["event_banner"] = (
+                    round(float(hit["cx"]) / w, 4),
+                    round(float(hit["cy"]) / h, 4),
+                )
+
+        elif page == "event_hub":
+            if not hub_boxes:
+                hub_boxes = _event_ocr(frame, "hub_bottom")
+            hit = next(
+                (b for b in hub_boxes if "挑战战斗" in str(b.get("raw", ""))),
+                None,
+            )
+            if hit is not None:
+                self._dynamic_points["challenge_entry"] = (
+                    round(float(hit["cx"]) / w, 4),
+                    round(max(0.05, float(hit["cy"]) / h - 0.085), 4),
+                )
+
+        elif page == "challenge":
+            title_boxes = _event_ocr(frame, "stage_title")
+            stage_hit = next(
+                (str(b.get("raw", "")) for b in title_boxes
+                 if "挑战战斗" in str(b.get("raw", ""))),
+                None,
+            )
+            obs["stage_title"] = stage_hit
+            btn_boxes = _event_ocr(frame, "challenge_btns")
+            qb = next(
+                (b for b in btn_boxes if "快速战斗" in str(b.get("raw", ""))),
+                None,
+            )
+            obs["quick_battle_lit"] = self._quick_battle_lit(frame, qb)
+            if qb is not None:
+                self._dynamic_points["quick_battle"] = (
+                    round(float(qb["cx"]) / w, 4),
+                    round(float(qb["cy"]) / h, 4),
+                )
+
+        elif page == "quick_modal":
+            if not modal_boxes:
+                modal_boxes = _event_ocr(frame, "modal")
+            modal_texts = [str(b.get("raw", "")) for b in modal_boxes]
+            obs["modal_stage"] = next(
+                (t for t in modal_texts if "挑战战斗" in t), None
+            )
+            obs["battle_count"] = self.flow.parse_battle_count(modal_texts)
+            for b in modal_boxes:
+                raw = self.flow.norm(b.get("raw", ""))
+                pt = (round(float(b["cx"]) / w, 4), round(float(b["cy"]) / h, 4))
+                if raw == "max":
+                    self._dynamic_points["modal_max"] = pt
+                elif raw == "取消":
+                    self._dynamic_points["modal_cancel"] = pt
+                elif raw.startswith("战斗") and "次" not in raw and "快速" not in raw:
+                    self._dynamic_points["modal_battle"] = pt
+
+        return obs
+
+    def click(self, name: str) -> None:
+        nx, ny = self._dynamic_points.get(name, self.flow.POINTS[name])
+        ctx = _screen_open()
+        _screen_act(ctx, {
+            "kind": "click",
+            "x": round(nx * ctx["width"]),
+            "y": round(ny * ctx["height"]),
+        })
+
+
+@mcp.tool()
+def daily_event_challenge_bd2(
+    timeout: float = 180.0,
+    dry_run: bool = False,
+    stop_before_battle: bool = False,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Run the daily Event Challenge 15 quick-battle (魔兽日常) in ONE local call.
+
+    Front page -> lower-right event banner (魔兽追踪者解锁) -> Event Hub ->
+    挑战战斗 -> checks that stage is 挑战战斗15, daily AP > 0, and the 快速战斗
+    button is lit (not greyed out). If 挑战战斗15 is locked/greyed out or AP is
+    0/5, returns cleanly to the front page without fighting any lower stage.
+
+    Otherwise opens 快速战斗 -> verifies 挑战战斗15 -> clicks MAX -> clicks 战斗
+    -> dismisses the REWARD overlay -> returns to the front page.
+
+    dry_run reports one observation with no input; stop_before_battle stops
+    right after MAX is set without spending AP. A second consuming run on the
+    same game day (UTC+8) is refused via ``.daily_state.json`` unless
+    ``force=True``.
+    """
+    try:
+        import event_challenge_daily as flow
+    except ImportError:
+        import sys as _sys
+        _sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import event_challenge_daily as flow
+
+    try:
+        _find_game_window()
+    except (GameWindowNotFound, RuntimeError) as exc:
+        return _screen_unavailable(exc)
+
+    if not dry_run and not stop_before_battle and not force:
+        try:
+            import daily_marker as _marker
+        except ImportError:
+            import sys as _sys
+            _sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import daily_marker as _marker
+        already = _marker.done("event_challenge")
+        if already:
+            return {
+                "ok": False,
+                "reason": "already_ran_today",
+                "ran_at": already,
+                "date": _marker.today(),
+                "message": "魔兽日常（活动挑战战斗15）今天已经跑过了；确实要再跑一次就传 force=True。",
+            }
+
+    driver = _EventChallengeDriver(flow)
+    if dry_run:
+        return {"ok": True, "reason": "dry_run", "observation": driver.observe()}
+
+    result = flow.EventChallengeFlow(
+        driver, timeout=timeout, stop_before_battle=stop_before_battle
+    ).run()
+    if result.get("battle_pressed"):
+        try:
+            import daily_marker as _marker
+        except ImportError:
+            import sys as _sys
+            _sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import daily_marker as _marker
+        result["marker"] = _marker.mark("event_challenge")
+    return result
 
 
 # ---------------------------------------------------------------------------

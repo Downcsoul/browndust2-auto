@@ -14,6 +14,7 @@ import time
 BUDGETS = {
     "open_collection": 20.0,
     "enter_mirror_wars": 35.0,
+    "dismiss_pvp_notice": 15.0,
     "walk_to_pre_battle": 18.0,
     "open_auto_settings": 18.0,
     "drag_shelf": 14.0,
@@ -21,15 +22,21 @@ BUDGETS = {
 }
 
 # One-shot actions are never retried: entering a cassette and pressing WASD
-# have side effects. Drags are bounded instead.
+# have side effects. Drags and entry-notice dismissals are bounded instead.
 LIMITS = {
     "open_collection": 1,
     "enter_mirror_wars": 1,
+    "dismiss_pvp_notice": 3,
     "walk_to_pre_battle": 1,
     "open_auto_settings": 1,
     "drag_shelf": 6,
     "drag_row": 3,
 }
+
+PVP_NOTICE_MARKERS = (
+    "赛季奖励", "赛季结算", "上赛季", "奖励已发放",
+    "恭喜晋级", "段位下滑", "段位变更", "段位已", "当前段位",
+)
 
 
 def norm(text) -> str:
@@ -56,6 +63,8 @@ def classify(texts) -> str:
         return "collection"
     if has("赛季") and has("胜利分"):
         return "tavern"
+    if any(has(marker) for marker in PVP_NOTICE_MARKERS):
+        return "pvp_notice"
     if has("返回战场") or (has("任务") and has("成就") and has("商店")):
         return "home"
     return "unknown"

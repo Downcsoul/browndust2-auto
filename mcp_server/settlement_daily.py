@@ -381,7 +381,8 @@ class SettlementFlow:
                         steps.append("scroll_list")
                         self.act({"kind": "drag",
                                   "x1": 0.45, "y1": 0.62,
-                                  "x2": 0.45, "y2": 0.42})
+                                  "x2": 0.45, "y2": 0.42,
+                                  "duration": 0.6})
                         settle = min(deadline, self.clock() + 1.2)
                         continue
 

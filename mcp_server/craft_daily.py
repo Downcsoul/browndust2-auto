@@ -213,9 +213,9 @@ def detect_n_row(frame) -> dict | None:
     y0, y1 = int(round(0.14 * h)), int(round(0.96 * h))
     arr = np.asarray(frame.crop((x0, y0, x1, y1)).convert("RGB"), dtype=np.int16)
     green = (
-        (arr[..., 1] > 110)
-        & ((arr[..., 1] - arr[..., 0]) > 20)
-        & ((arr[..., 1] - arr[..., 2]) > 20)
+        (arr[..., 1] > 140)
+        & ((arr[..., 1] - arr[..., 0]) > 45)
+        & ((arr[..., 1] - arr[..., 2]) > 45)
     )
     num, _labels, stats, centroids = cv2.connectedComponentsWithStats(
         green.astype(np.uint8), connectivity=8
@@ -223,23 +223,28 @@ def detect_n_row(frame) -> dict | None:
 
     min_w, max_w = max(3, int(0.004 * w)), max(12, int(0.025 * w))
     min_h, max_h = max(4, int(0.008 * h)), max(16, int(0.040 * h))
-    badges: list[tuple[float, float]] = []
+    badges: list[tuple[float, float, int, int]] = []
     for idx in range(1, num):
         _bx, _by, bw, bh, area = [int(v) for v in stats[idx]]
         if not (min_w <= bw <= max_w and min_h <= bh <= max_h):
             continue
         if area < max(6, int(0.00001 * w * h)):
             continue
+        aspect = bw / max(1, bh)
+        if not (0.45 <= aspect <= 2.0):
+            continue
+        if area / max(1, bw * bh) < 0.38:
+            continue
         rx = (x0 + float(centroids[idx][0])) / w
         ry = (y0 + float(centroids[idx][1])) / h
-        badges.append((rx, ry))
+        badges.append((rx, ry, bw, bh))
 
     if len(badges) < 6:
         return None
 
-    # Cluster badges into horizontal rows (within +-0.012h).
+    # Cluster badges into horizontal rows (within +-0.014h).
     badges.sort(key=lambda p: p[1])
-    rows: list[list[tuple[float, float]]] = []
+    rows: list[list[tuple[float, float, int, int]]] = []
     for pt in badges:
         if rows and abs(pt[1] - rows[-1][0][1]) <= 0.014:
             rows[-1].append(pt)
@@ -251,13 +256,25 @@ def detect_n_row(frame) -> dict | None:
             continue
         row.sort(key=lambda p: p[0])
         # Deduplicate close fragments on the same badge
-        dedup: list[tuple[float, float]] = []
+        dedup: list[tuple[float, float, int, int]] = []
         for pt in row:
             if dedup and pt[0] - dedup[-1][0] < 0.025:
                 continue
             dedup.append(pt)
         if len(dedup) < 6:
             continue
+        # Real N badges are identical UI sprites, so widths & heights across
+        # the row must agree tightly (rejects random green pixels in UR art).
+        med_w = sorted(p[2] for p in dedup)[len(dedup) // 2]
+        med_h = sorted(p[3] for p in dedup)[len(dedup) // 2]
+        uniform = [
+            p for p in dedup
+            if (0.60 * med_w <= p[2] <= 1.50 * med_w
+                and 0.60 * med_h <= p[3] <= 1.50 * med_h)
+        ]
+        if len(uniform) < 6:
+            continue
+        dedup = uniform
         gaps = [
             dedup[i + 1][0] - dedup[i][0]
             for i in range(len(dedup) - 1)
@@ -483,7 +500,13 @@ class CraftDailyFlow:
             stage = "open_list"
             self._click("craft_entry")
             if self._wait_page("list", budget=BUDGETS["open_list"]) is None:
-                return self._out(False, "list_not_confirmed", stage)
+                # Swallowed click on 装备制作: retry once only if still on equipment.
+                if self._observe().get("page") == "equipment":
+                    self._click("craft_entry")
+                    if self._wait_page("list", budget=BUDGETS["open_list"]) is None:
+                        return self._out(False, "list_not_confirmed", stage)
+                else:
+                    return self._out(False, "list_not_confirmed", stage)
 
             stage = "scroll"
             if not self._scroll_to_bottom():
@@ -491,6 +514,33 @@ class CraftDailyFlow:
 
             stage = "sword"
             detail = self._open_detail("sword")
+            if detail is None and callable(getattr(self.driver, "find_n_row", None)):
+                # Self-recovery if detect_n_row false-positived at the top of the
+                # list and opened a non-sword (e.g. UR) detail page: zero cost to
+                # close detail, force-scroll to bottom, and retry once.
+                obs_after = self._observe()
+                if obs_after.get("page") == "detail":
+                    self._click("back_detail")
+                    if self._wait_page("list", budget=BUDGETS["back"]) is not None:
+                        clear_dyn = getattr(self.driver, "clear_dynamic_points", None)
+                        if callable(clear_dyn):
+                            clear_dyn()
+                        drag_pause = getattr(
+                            self.driver, "drag_settle_seconds", self.driver.settle_seconds
+                        )
+                        grid_fp = getattr(self.driver, "grid_fingerprint", None)
+                        prev_fp = grid_fp() if callable(grid_fp) else None
+                        for _ in range(5):
+                            self.driver.drag_up()
+                            self.steps.append("drag_up")
+                            self.pause(drag_pause)
+                            if callable(grid_fp):
+                                cur_fp = grid_fp()
+                                if not grid_moved(prev_fp, cur_fp):
+                                    break
+                                prev_fp = cur_fp
+                        self.driver.find_n_row()
+                        detail = self._open_detail("sword")
             if detail is None:
                 return self._out(False, "sword_not_opened", stage)
             self.weapon = "sword"
