@@ -48,12 +48,10 @@ def main() -> None:
         result = server.walk_onto_teleport_circle_bd2(keys=keys, max_steps=steps)
     elif command == "map":
         # read-only page model + markers on an already open map
-        import numpy as np
-        import pyautogui
         hwnd, _pid = server._find_game_window()
         server._focus_game(hwnd)
         left, top, width, height = server._client_bounds(hwnd)
-        img = pyautogui.screenshot(region=(left, top, width, height)).convert("RGB")
+        img = server._grab_client(left, top, width, height, hwnd=hwnd).convert("RGB")
         state = server._teleport_map_state(img, width, height, with_markers=True)
         state["title"] = server._teleport_map_text(
             img, width, height, server.TELEPORT_MAP_TITLE_REGION)
@@ -66,15 +64,13 @@ def main() -> None:
         # No focus, no click - the user opens the page by hand.
         import time
 
-        import pyautogui
-
         limit = float(sys.argv[2]) if len(sys.argv) > 2 else 150.0
         hwnd, _pid = server._find_game_window()
         left, top, width, height = server._client_bounds(hwnd)
         deadline = time.monotonic() + limit
         last = ""
         while time.monotonic() < deadline:
-            image = pyautogui.screenshot(region=(left, top, width, height)).convert("RGB")
+            image = server._grab_client(left, top, width, height, hwnd=hwnd).convert("RGB")
             strip = image.crop((0, 0, int(width * 0.45), int(height * 0.12)))
             boxes = server._cassette_ocr(strip, origin=(0, 0), scale=1.5, border=8)
             last = " ".join(b["text"] for b in boxes if b["score"] > 0.5)

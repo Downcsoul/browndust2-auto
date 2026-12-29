@@ -8,6 +8,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "mcp_server")))
 
+import collect_map  # noqa: E402
 import server  # noqa: E402
 
 
@@ -65,8 +66,8 @@ class TestCollectMapCyclic(unittest.TestCase):
         pages = _make_story1_pages(party_on_idx=2)
         driver = FakeMapDriver(pages, start_pos=1, cyclic=True)
 
-        with mock.patch.object(server, "_collect_page", side_effect=driver.current), \
-             mock.patch.object(server, "_collect_turn_once", side_effect=driver.turn):
+        with mock.patch.object(collect_map, "_collect_page", side_effect=driver.current), \
+             mock.patch.object(collect_map, "_collect_turn_once", side_effect=driver.turn):
             scan = server._collect_scan_pages({})
 
         self.assertTrue(scan["ok"])
@@ -89,8 +90,8 @@ class TestCollectMapCyclic(unittest.TestCase):
         pages = _make_story1_pages(party_on_idx=1)
         driver = FakeMapDriver(pages, start_pos=0, cyclic=True)
 
-        with mock.patch.object(server, "_collect_page", side_effect=driver.current), \
-             mock.patch.object(server, "_collect_turn_once", side_effect=driver.turn):
+        with mock.patch.object(collect_map, "_collect_page", side_effect=driver.current), \
+             mock.patch.object(collect_map, "_collect_turn_once", side_effect=driver.turn):
             scan = server._collect_scan_pages({})
 
         self.assertTrue(scan["ok"])
@@ -102,8 +103,8 @@ class TestCollectMapCyclic(unittest.TestCase):
         pages = _make_story1_pages(party_on_idx=4)
         driver = FakeMapDriver(pages, start_pos=3, cyclic=True)
 
-        with mock.patch.object(server, "_collect_page", side_effect=driver.current), \
-             mock.patch.object(server, "_collect_turn_once", side_effect=driver.turn):
+        with mock.patch.object(collect_map, "_collect_page", side_effect=driver.current), \
+             mock.patch.object(collect_map, "_collect_turn_once", side_effect=driver.turn):
             scan = server._collect_scan_pages({})
 
         self.assertTrue(scan["ok"])
@@ -115,8 +116,8 @@ class TestCollectMapCyclic(unittest.TestCase):
         pages = _make_story1_pages(party_on_idx=3)
         driver = FakeMapDriver(pages, start_pos=2, cyclic=False)
 
-        with mock.patch.object(server, "_collect_page", side_effect=driver.current), \
-             mock.patch.object(server, "_collect_turn_once", side_effect=driver.turn):
+        with mock.patch.object(collect_map, "_collect_page", side_effect=driver.current), \
+             mock.patch.object(collect_map, "_collect_turn_once", side_effect=driver.turn):
             scan = server._collect_scan_pages({})
 
         self.assertTrue(scan["ok"])
@@ -133,8 +134,8 @@ class TestCollectMapCyclic(unittest.TestCase):
         pages = _make_story1_pages(party_on_idx=4)
         driver = FakeMapDriver(pages, start_pos=3, cyclic=True)
 
-        with mock.patch.object(server, "_collect_page", side_effect=driver.current), \
-             mock.patch.object(server, "_collect_turn_once", side_effect=driver.turn):
+        with mock.patch.object(collect_map, "_collect_page", side_effect=driver.current), \
+             mock.patch.object(collect_map, "_collect_turn_once", side_effect=driver.turn):
             res = server._collect_goto_position(
                 {}, 1, target_label="安全 卢戈镇", target_index=1, page_count=5
             )
@@ -147,8 +148,8 @@ class TestCollectMapCyclic(unittest.TestCase):
         pages = _make_story1_pages(party_on_idx=2)
         driver = FakeMapDriver(pages, start_pos=1, cyclic=True)
 
-        with mock.patch.object(server, "_collect_page", side_effect=driver.current), \
-             mock.patch.object(server, "_collect_turn_once", side_effect=driver.turn):
+        with mock.patch.object(collect_map, "_collect_page", side_effect=driver.current), \
+             mock.patch.object(collect_map, "_collect_turn_once", side_effect=driver.turn):
             res = server._collect_goto_position(
                 {}, 1, target_label="不存在的地图", target_index=1, page_count=5
             )
@@ -160,7 +161,7 @@ class TestCollectMapCyclic(unittest.TestCase):
     def test_travel_town_refuses_inn_page(self):
         inn_page = _make_story1_pages(party_on_idx=2)[3]
         with mock.patch.object(
-            server,
+            collect_map,
             "_collect_goto_position",
             return_value={"ok": True, "page": inn_page, "position": 1},
         ), mock.patch.object(server, "teleport_map_go_bd2") as mock_go:
@@ -257,10 +258,10 @@ class TestCollectMapCyclic(unittest.TestCase):
         ctx = {"left": 0, "top": 0, "width": 100, "height": 100}
 
         # Safe -> M-map autowalk (no slot 5)
-        with mock.patch.object(server, "_collect_open_region_map", return_value={"ok": True, "rgb": dummy_rgb}), \
-             mock.patch.object(server, "_region_map_classify", return_value={"kind": "safe", "is_hunting": False}), \
-             mock.patch.object(server, "_region_map_find_teleport_icons", return_value=[{"x": 40, "y": 50, "score": 0.95}]), \
-             mock.patch.object(server, "_collect_autowalk_via_region_map", return_value={"ok": True, "reason": "arrived_on_pad"}) as m_walk, \
+        with mock.patch.object(collect_map, "_collect_open_region_map", return_value={"ok": True, "rgb": dummy_rgb}), \
+             mock.patch.object(collect_map, "_region_map_classify", return_value={"kind": "safe", "is_hunting": False}), \
+             mock.patch.object(collect_map, "_region_map_find_teleport_icons", return_value=[{"x": 40, "y": 50, "score": 0.95}]), \
+             mock.patch.object(collect_map, "_collect_autowalk_via_region_map", return_value={"ok": True, "reason": "arrived_on_pad"}) as m_walk, \
              mock.patch.object(server, "cast_teleport_skill_bd2") as m_cast:
             r1 = server._collect_reach_pad_off_circle(ctx, deadline=9999999999.0)
         self.assertTrue(r1["ok"])
@@ -269,10 +270,10 @@ class TestCollectMapCyclic(unittest.TestCase):
         m_cast.assert_not_called()
 
         # Hunting battle -> M-map autowalk (combat_triggered propagates cleanly)
-        with mock.patch.object(server, "_collect_open_region_map", return_value={"ok": True, "rgb": dummy_rgb}), \
-             mock.patch.object(server, "_region_map_classify", return_value={"kind": "battle", "is_hunting": True}), \
-             mock.patch.object(server, "_region_map_find_teleport_icons", return_value=[{"x": 40, "y": 50, "score": 0.95}]), \
-             mock.patch.object(server, "_collect_autowalk_via_region_map", return_value={"ok": False, "reason": "combat_triggered"}) as m_walk, \
+        with mock.patch.object(collect_map, "_collect_open_region_map", return_value={"ok": True, "rgb": dummy_rgb}), \
+             mock.patch.object(collect_map, "_region_map_classify", return_value={"kind": "battle", "is_hunting": True}), \
+             mock.patch.object(collect_map, "_region_map_find_teleport_icons", return_value=[{"x": 40, "y": 50, "score": 0.95}]), \
+             mock.patch.object(collect_map, "_collect_autowalk_via_region_map", return_value={"ok": False, "reason": "combat_triggered"}) as m_walk, \
              mock.patch.object(server, "cast_teleport_skill_bd2") as m_cast:
             r2 = server._collect_reach_pad_off_circle(ctx, deadline=9999999999.0)
         self.assertFalse(r2["ok"])
@@ -281,11 +282,11 @@ class TestCollectMapCyclic(unittest.TestCase):
         m_cast.assert_not_called()
 
         # Normal battle -> close M map & cast slot 5 (no autowalk)
-        with mock.patch.object(server, "_collect_open_region_map", return_value={"ok": True, "rgb": dummy_rgb}), \
-             mock.patch.object(server, "_region_map_classify", return_value={"kind": "battle", "is_hunting": False}), \
-             mock.patch.object(server, "_collect_close_region_map", return_value={"ok": True}) as m_close, \
+        with mock.patch.object(collect_map, "_collect_open_region_map", return_value={"ok": True, "rgb": dummy_rgb}), \
+             mock.patch.object(collect_map, "_region_map_classify", return_value={"kind": "battle", "is_hunting": False}), \
+             mock.patch.object(collect_map, "_collect_close_region_map", return_value={"ok": True}) as m_close, \
              mock.patch.object(server, "cast_teleport_skill_bd2", return_value={"ok": True, "reason": "teleport_map_open"}) as m_cast, \
-             mock.patch.object(server, "_collect_autowalk_via_region_map") as m_walk:
+             mock.patch.object(collect_map, "_collect_autowalk_via_region_map") as m_walk:
             r3 = server._collect_reach_pad_off_circle(ctx, deadline=9999999999.0)
         self.assertTrue(r3["ok"])
         self.assertEqual(r3["route"], "teleport_skill_5")
@@ -307,7 +308,7 @@ class TestCollectMapCyclic(unittest.TestCase):
             idx[0] += 1
             return pages[idx[0]]
 
-        with mock.patch.object(server, "_collect_turn_fast", side_effect=fake_turn):
+        with mock.patch.object(collect_map, "_collect_turn_fast", side_effect=fake_turn):
             res = server._collect_goto_next_battle_fast({}, pages[0])
         self.assertTrue(res["ok"])
         self.assertEqual(res["page"]["page_index"], 3)

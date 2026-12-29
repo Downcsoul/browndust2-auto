@@ -8,8 +8,8 @@
 
 | 层 | 位置 | 作用 |
 |---|---|---|
-| **知识层** | `.agents/skills/browndust2-control/SKILL.md` | 写清「哪个页面、点哪里、怎么确认成功了」，是玩法规则 |
-| **动作层** | `mcp_server/` | 本地 MCP 服务，37 个工具：抓屏、键鼠、OCR、快慢双系统、走位及组装好的日常任务 |
+| **知识层** | `.agents/skills/browndust2-control/` | `SKILL.md` 精简主入口 + `references/` 按模块拆分的玩法规则 |
+| **动作层** | `mcp_server/` | 本地 MCP 服务，38 个工具：抓屏、键鼠、OCR、快慢双系统、走位及组装好的日常/跑图任务 |
 
 玩法细节全在 `SKILL.md` 里，README 只讲**怎么装、能干什么、哪里还没做完**。
 
@@ -25,8 +25,8 @@
 
 - **平台**：Windows 桌面端（电脑端客户端）。
 - **窗口**：**全屏窗口模式**运行。
-- **客户区尺寸实测**：2560×1476 与 1536×864 两种。代码里所有坐标都按「当前客户区尺寸比例」推导，不写死像素。
-- **客户端版本**：v2.40.16 前后。
+- **客户区尺寸实测**：2560×1440、2560×1476 与 1536×864。代码里所有坐标都按「当前客户区尺寸比例」推导，不写死像素。
+- **客户端版本**：v2.41.13 前后（历史记录含 v2.40.16）。
 
 **其他环境全部未验证**：窗口化/无边框、其他分辨率、系统缩放非 100%、其他语言客户端、手机端、模拟器——**效果未知，能不能跑我不知道**。像素判据对布局变化很敏感，一次客户端更新就可能让一批阈值失效。
 
@@ -72,7 +72,7 @@
 
 **每张卡带只收三张图**：安全城镇、战斗Ⅰ、战斗Ⅱ。纯「战斗」页（如废弃矿山）没有召集/制服，不去。
 
-单卡带流程：站城镇阵上 → 探查(1) + 吸收(2) → 传战斗Ⅰ → 吸收/召集/制服(2,3,4) → 传战斗Ⅱ → 2,3,4 → 传回城镇。探查是 **180 秒限时 buff**，单卡带实测 143 秒跑完，余量很薄，**不能绕路**。
+单卡带流程（`collect_map.py`，v2.41.13 零 OCR 提速版）：先切技能组 2 → 用 `F` 图标形状模板（`.local_cache/f_icon_*.png`）判断是否站在传送阵上（不在阵上则点左上角 `M` 大地图按安全区/狩猎图自动寻路、普通战斗图放 5 号传送技能，遇怪即停）→ 城镇 `探查(1) + 吸收(2)` → 战斗Ⅰ `2/3/4` → 战斗Ⅱ `2/3/4` → 回第 1 页城镇（排除旅馆）。实测单卡带 **~52–54 秒**完成（远低于 180 秒探查上限）。
 
 ---
 
@@ -109,7 +109,8 @@
 | 每日精炼 | `daily_refine_bd2` | 星标筛选 → 连续精炼 |
 | 每日结算 | `daily_settlement_bd2` | 哥布林遗迹 + 圣石洞穴点 MAX |
 | 最小圣石查询 | `find_least_stone_bd2` | 只读不花钱，停在圣石洞穴页 |
-| 传送/走位 | `open_teleport_map_bd2` 等 | 开图、判定踩阵、小步走位 |
+| 魔兽活动挑战 15 | `daily_event_challenge_bd2` | 仅在 `挑战战斗15` 解锁且有当日 AP 时点满快速战斗，绝不打低层 |
+| 传送/走位 | `open_teleport_map_bd2` / `hold_keys_bd2` 等 | 开图、判定踩阵、小步走位 |
 
 ---
 
@@ -128,7 +129,7 @@ uv sync --locked
 cd mcp_server
 python -m venv .venv
 .venv\Scripts\activate
-pip install "mcp>=1.28,<2" pyautogui pywin32 psutil Pillow "rapidocr-onnxruntime>=1.4.4"
+pip install "mcp>=1.28,<2" pywin32 psutil Pillow "rapidocr-onnxruntime>=1.4.4"
 ```
 
 OCR 用的是 `rapidocr-onnxruntime`，**首次加载会解压模型**，第一帧 OCR 会比之后慢。
@@ -177,23 +178,29 @@ OCR 用的是 `rapidocr-onnxruntime`，**首次加载会解压模型**，第一�
 
 ```
 .
-├── .agents/skills/browndust2-control/SKILL.md   # 知识层：玩法规则（唯一真源）
+├── .agents/skills/browndust2-control/
+│   ├── SKILL.md                  # 精简主入口（启动、模式切换、退出与索引）
+│   └── references/               # 按需加载子文档：pvp.md / dailies.md / field_run.md / primitives.md
 ├── mcp_server/
-│   ├── server.py                 # MCP 入口，37 个工具
+│   ├── server.py                 # MCP 入口与基础窗口/传送工具（38 个工具）
+│   ├── collect_map.py            # 跑图收菜状态机（零 OCR 快速流水线 + M 图三分流 + 防误进旅馆）
 │   ├── fast_vision.py            # 系统 1：PrintWindow/BitBlt 抓屏、CPU 调优 OCR、本机模板缓存
 │   ├── dual_system.py            # 快慢双系统路由与系统 2 Set-of-Mark 标框图生成
 │   ├── win_input.py              # 纯 Win32 SendInput 鼠标/键盘硬件扫描码后端
-│   ├── screen_ops.py             # 声明式「条件→动作」闭环（支持 template_match / 跳过静态帧 OCR）
+│   ├── screen_ops.py             # 游戏无关的声明式「条件→动作」原语
 │   ├── daily_game_io.py          # 可注入 IO，让日常逻辑能离线测
 │   ├── pvp_auto_entry.py / guild_daily.py / craft_daily.py / refine_daily.py
-│   ├── daily_home_gacha.py / settlement_daily.py / stone_least.py
+│   ├── daily_home_gacha.py / settlement_daily.py / stone_least.py / event_challenge_daily.py
 │   ├── stage_walk_ops.py         # 传送/走位
 │   ├── daily_marker.py           # 「今天做过没有」的日级标记
 │   └── pyproject.toml / uv.lock
 └── tests/                        # 离线单测 + 真机探针
 ```
 
-设计约定：**知识/规则 → SKILL.md，能力/动作 → MCP 工具**。工具里不含地图名、技能名、页面文字和模板图，这些全部由调用方按当前屏幕传进去，所以换游戏版本时改的是知识层，不是代码。
+设计分层：
+- **底层通用原语**（`screen_ops.py`、`win_input.py`、`fast_vision.py`、`dual_system.py`）保持游戏无关，不含固定地图名、页面文本或游戏素材；
+- **高层任务模块**（`*_daily.py`、`collect_map.py`）封装针对当前版本实测的页面状态机与像素/OCR 判据，本机自学习模板统一存放在 `.local_cache/`（已 gitignore，不入库）；
+- **知识层**（`SKILL.md` + `references/`）记录操作边界、异常恢复与版本踩坑笔记。
 
 ---
 

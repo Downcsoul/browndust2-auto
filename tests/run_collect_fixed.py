@@ -34,9 +34,8 @@ try:  # DPI awareness first, otherwise the client area is reported 2x small
 except Exception:  # pragma: no cover
     pass
 
-import pyautogui  # noqa: E402
-
 import server  # noqa: E402
+import win_input  # noqa: E402
 
 SLOT1_CENTRE = (0.8203, 0.9485)
 GROUP2_RATIO = (0.9102, 0.9383)
@@ -69,7 +68,7 @@ def _press(ctx, states, slot):
         entry = next((s for s in states["skills"] if s["slot"] == 1), None)
         if entry is None or not entry["clickable"]:
             return {"slot": 1, "pressed": False, "reason": "not_clickable"}
-        pyautogui.click(
+        win_input.click(
             ctx["left"] + int(ctx["width"] * SLOT1_CENTRE[0]),
             ctx["top"] + int(ctx["height"] * SLOT1_CENTRE[1]),
         )
