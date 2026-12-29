@@ -1043,9 +1043,121 @@ TELEPORT_F_CHIP_W_MAX = 0.80
 TELEPORT_F_CHIP_DIST = (1.05, 1.95)  # chip centre distance / plate radius
 TELEPORT_F_CENTRE_R = 0.20     # palm sample radius / plate radius
 TELEPORT_F_RING = (0.28, 0.50)  # plate ring sample band / plate radius
-TELEPORT_F_DELTA_MIN = 60.0    # ring minus palm; measured 137 hand, -9 flat
+TELEPORT_F_DELTA_MIN = 35.0    # ring minus palm fallback when no local template is cached
+TELEPORT_F_PATCH_RATIO = 0.56  # inner-plate half-size / plate radius (captures glyph without outer rim)
+TELEPORT_F_SEARCH_MARGIN = 0.14  # extra half-size / plate radius to tolerate +-6 px anchor drift
+TELEPORT_F_TEMPLATE_SIZE = 48  # canonical grayscale template side length (px)
+TELEPORT_F_TEMPLATE_MIN = 0.78  # minimum TM_CCOEFF_NORMED score to classify an F icon
+TELEPORT_F_TEMPLATE_MARGIN = 0.08  # hand must beat every other cached F-icon class by this margin
 TELEPORT_PAD_GLYPH_MIN = 0.5   # % of the character ROI covered by cyan glyphs
 TELEPORT_PAD_ROI = (0.34, 0.40, 0.68, 0.74)  # x0, y0, x1, y1 as fractions
+
+_TELEPORT_F_TEMPLATE_CACHE: dict[str, tuple[float, Any]] = {}
+
+
+def _teleport_f_templates() -> dict[str, Any]:
+    """Load local F-slot glyph templates (`f_icon_<kind>.png`) from `.local_cache/`."""
+    import cv2
+
+    cache_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".local_cache")
+    if not os.path.isdir(cache_dir):
+        return {}
+    out: dict[str, Any] = {}
+    for fname in os.listdir(cache_dir):
+        if not (fname.startswith("f_icon_") and fname.endswith(".png")):
+            continue
+        kind = fname[len("f_icon_"):-len(".png")].strip()
+        if not kind:
+            continue
+        fpath = os.path.join(cache_dir, fname)
+        try:
+            mtime = os.path.getmtime(fpath)
+        except OSError:
+            continue
+        cached = _TELEPORT_F_TEMPLATE_CACHE.get(kind)
+        if cached is not None and cached[0] == mtime:
+            out[kind] = cached[1]
+            continue
+        tpl = cv2.imread(fpath, cv2.IMREAD_GRAYSCALE)
+        if tpl is None or tpl.size == 0:
+            continue
+        if tpl.shape != (TELEPORT_F_TEMPLATE_SIZE, TELEPORT_F_TEMPLATE_SIZE):
+            tpl = cv2.resize(
+                tpl,
+                (TELEPORT_F_TEMPLATE_SIZE, TELEPORT_F_TEMPLATE_SIZE),
+                interpolation=cv2.INTER_AREA,
+            )
+        _TELEPORT_F_TEMPLATE_CACHE[kind] = (mtime, tpl)
+        out[kind] = tpl
+    return out
+
+
+def _teleport_f_classify(
+    gray, fx: float, fy: float, radius: float, *, templates: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Classify the F-slot glyph against cached local `f_icon_*.png` templates.
+
+    Distinguishes the teleport hand icon (`hand`) from NPC interaction icons
+    that share the same white plate + dark silhouette + white `F` chip geometry
+    (such as the merchant money-bag `shop` icon in Story 5, which fooled the
+    ring-minus-centre brightness delta test with delta=82.3).
+    """
+    import cv2
+
+    tpls = _teleport_f_templates() if templates is None else templates
+    if "hand" not in tpls:
+        return {"classifier": "delta_fallback", "f_kind": None, "scores": {}}
+
+    h, w = gray.shape[:2]
+    half = int(round(radius * (TELEPORT_F_PATCH_RATIO + TELEPORT_F_SEARCH_MARGIN)))
+    cx, cy = int(round(fx)), int(round(fy))
+    x0, y0 = max(0, cx - half), max(0, cy - half)
+    x1, y1 = min(w, cx + half), min(h, cy + half)
+    if x1 - x0 < 12 or y1 - y0 < 12:
+        return {"classifier": "template", "f_kind": "unknown", "scores": {}, "is_hand": False}
+
+    target_side = int(
+        round(
+            TELEPORT_F_TEMPLATE_SIZE
+            * (TELEPORT_F_PATCH_RATIO + TELEPORT_F_SEARCH_MARGIN)
+            / TELEPORT_F_PATCH_RATIO
+        )
+    )
+    patch = cv2.resize(
+        gray[y0:y1, x0:x1].astype("uint8"),
+        (target_side, target_side),
+        interpolation=cv2.INTER_AREA,
+    )
+    scores: dict[str, float] = {}
+    for kind, tpl in tpls.items():
+        if patch.shape[0] < tpl.shape[0] or patch.shape[1] < tpl.shape[1]:
+            continue
+        res = cv2.matchTemplate(patch, tpl, cv2.TM_CCOEFF_NORMED)
+        scores[kind] = round(float(res.max()), 4)
+
+    hand_score = scores.get("hand", -1.0)
+    other_scores = {k: v for k, v in scores.items() if k != "hand"}
+    best_other = max(other_scores.values()) if other_scores else -1.0
+    best_kind = max(scores, key=lambda k: scores[k]) if scores else "unknown"
+    best_score = scores.get(best_kind, -1.0)
+
+    is_hand = (
+        hand_score >= TELEPORT_F_TEMPLATE_MIN
+        and (not other_scores or hand_score >= best_other + TELEPORT_F_TEMPLATE_MARGIN)
+    )
+    if is_hand:
+        f_kind = "hand"
+    elif best_kind != "hand" and best_score >= TELEPORT_F_TEMPLATE_MIN:
+        f_kind = best_kind
+    else:
+        f_kind = "unknown"
+
+    return {
+        "classifier": "template",
+        "f_kind": f_kind,
+        "is_hand": bool(is_hand),
+        "scores": scores,
+    }
 
 
 def _teleport_f_read(rgb, width: int, height: int, anchor: dict[str, Any]) -> dict[str, Any]:
@@ -1101,10 +1213,25 @@ def _teleport_f_read(rgb, width: int, height: int, anchor: dict[str, Any]) -> di
     delta = ring - centre
 
     present = chip is not None
-    is_hand = present and delta > TELEPORT_F_DELTA_MIN
+    if present:
+        cls = _teleport_f_classify(gray, fx, fy, radius)
+        if cls["classifier"] == "template":
+            is_hand = bool(cls["is_hand"])
+            f_kind = cls["f_kind"]
+        else:
+            is_hand = bool(delta > TELEPORT_F_DELTA_MIN)
+            f_kind = "hand" if is_hand else "unknown"
+    else:
+        cls = {"classifier": "none", "scores": {}}
+        is_hand = False
+        f_kind = "none"
+
     return {
         "present": bool(present),
         "is_hand": bool(is_hand),
+        "f_kind": f_kind,
+        "classifier": cls["classifier"],
+        "template_scores": cls["scores"],
         "center": {"x": int(round(float(fx))), "y": int(round(float(fy)))},
         "radius": round(radius, 1),
         "chip": chip,
@@ -1461,7 +1588,9 @@ TELEPORT_MARKER_RING_OFFSET = 54.0     # chip centre is this far below ring cent
 TELEPORT_MARKER_ANNULUS = (26.0, 52.0)  # ring band, relative to the ring centre
 
 
-def _teleport_map_markers(img, width: int, height: int) -> list[dict[str, Any]]:
+def _teleport_map_markers(
+    img, width: int, height: int, *, with_numbers: bool = True
+) -> list[dict[str, Any]]:
     """Locate the numbered destination markers on the open map page.
 
     Pure pixels: near-white mask -> compact chip-sized blobs -> require white
@@ -1477,7 +1606,7 @@ def _teleport_map_markers(img, width: int, height: int) -> list[dict[str, Any]]:
     white = (v >= 235) & (sat <= 32)
 
     body = np.zeros((height, width), dtype=bool)
-    body[int(height * 0.10):int(height * 0.84), :] = True
+    body[int(height * 0.10):int(height * 0.84), int(width * 0.22):int(width * 0.78)] = True
     white &= body
 
     scale = height / 1476.0
@@ -1524,8 +1653,9 @@ def _teleport_map_markers(img, width: int, height: int) -> list[dict[str, Any]]:
             "number": None,
         })
 
-    for marker in markers:
-        marker["number"] = _teleport_marker_number(img, marker["chip_center"])
+    if with_numbers:
+        for marker in markers:
+            marker["number"] = _teleport_marker_number(img, marker["chip_center"])
     markers.sort(key=lambda m: -m["ring_px"])
     deduped: list[dict[str, Any]] = []
     for marker in markers:
@@ -1550,7 +1680,7 @@ def _teleport_marker_number(img, center: dict[str, int]) -> int | None:
     for box in boxes:
         if box["score"] < 0.5:
             continue
-        digits = "".join(ch for ch in box["text"] if ch.isdigit())
+        digits = "".join(ch for ch in box["text"] if ch.isascii() and ch.isdigit())
         if digits:
             return int(digits)
     return None
@@ -1666,6 +1796,8 @@ def open_teleport_map_bd2(timeout: float = 12.0) -> dict[str, Any]:
     win_input.click(left + cx, top + cy)
 
     last_title = ""
+    fallback_at = time.monotonic() + 2.2
+    used_key_fallback = False
     while time.monotonic() < deadline:
         time.sleep(0.35)
         img = _grab_client(left, top, width, height, hwnd=hwnd)
@@ -1675,6 +1807,7 @@ def open_teleport_map_bd2(timeout: float = 12.0) -> dict[str, Any]:
             state.update({
                 "ok": True,
                 "reason": "teleport_map_open",
+                "opened_by": "key_f_fallback" if used_key_fallback else "click",
                 "title": last_title,
                 "f_icon_center": {"x": cx, "y": cy},
                 "client_size": {"width": width, "height": height},
@@ -1684,6 +1817,12 @@ def open_teleport_map_bd2(timeout: float = 12.0) -> dict[str, Any]:
                 ),
             })
             return state
+        if not used_key_fallback and time.monotonic() >= fallback_at:
+            # Clicking the F plate can occasionally miss or be swallowed on some
+            # frames (observed 2026-12-29 on 剧情1); pressing keyboard 'f' once
+            # while still confirmed on the pad opens 移动魔法阵 reliably.
+            used_key_fallback = True
+            win_input.press_key("f")
     return {
         "ok": False,
         "reason": "map_not_opened",
@@ -2097,6 +2236,343 @@ COLLECT_MAP_ARROW_RIGHT = (0.805, 0.480)
 COLLECT_MAP_BACK = (0.067, 0.042)
 COLLECT_TURN_LIMIT = 8
 COLLECT_SEARCH_OCR_SCALE = 3.0
+COLLECT_NON_TOWN_KEYWORDS = ("旅馆", "酒馆", "宿屋", "客栈")
+
+# Region map (opened by clicking the upper-left round minimap or pressing M).
+REGION_MAP_MINIMAP_RATIO = (0.150, 0.240)
+REGION_MAP_BACK_RATIO = (0.088, 0.032)
+REGION_MAP_TELEPORT_MIN = 0.72
+_REGION_MAP_TELEPORT_CACHE: tuple[float, Any] | None = None
+
+
+def _region_map_is_open(rgb, width: int, height: int) -> bool:
+    """2 ms pure-pixel check: is the M region map currently open?
+
+    Verified 2026-12-29 on 2560x1440 (战斗Ⅰ 洞穴神殿) and 2000x1100 (战斗 蜥蜴人祭坛):
+    the bottom-right `世界地图` pill is bright warm cream (mean ~187-195) while
+    the right-hand map canvas behind it is dark (mean < 55).
+    """
+    import numpy as np
+
+    wm = rgb[int(height * 0.915):int(height * 0.955), int(width * 0.825):int(width * 0.925)]
+    if wm.size == 0:
+        return False
+    wm_mean = float(wm.mean())
+    if wm_mean < 160.0:
+        return False
+    r_m, g_m, b_m = float(wm[:, :, 0].mean()), float(wm[:, :, 1].mean()), float(wm[:, :, 2].mean())
+    if abs(r_m - b_m) > 35.0:
+        return False
+    canvas = rgb[int(height * 0.25):int(height * 0.60), int(width * 0.58):int(width * 0.85)]
+    if canvas.size == 0 or float(canvas.mean()) > 65.0:
+        return False
+    return True
+
+
+def _region_map_classify(rgb, width: int, height: int) -> dict[str, Any]:
+    """2 ms pure-pixel classifier for the open M region map (zero OCR).
+
+    Distinguishes:
+      * ``safe`` (green top-left prefix)
+      * ``battle`` + ``is_hunting=False`` (normal 战斗Ⅰ / 战斗Ⅱ: wider red prefix,
+        bottom-left bar shows grey chest + percentage, 0% mid-bar saturation)
+      * ``battle`` + ``is_hunting=True`` (狩猎地图: narrower red prefix without
+        Roman numeral AND bottom-left capsule shows colorful material icons,
+        measured 11.10% mid-bar saturation vs 0.00% on normal battle maps).
+    """
+    import cv2
+    import numpy as np
+
+    roi = rgb[int(height * 0.015):int(height * 0.055), int(width * 0.115):int(width * 0.21)]
+    r = roi[:, :, 0].astype(np.int16)
+    g = roi[:, :, 1].astype(np.int16)
+    b = roi[:, :, 2].astype(np.int16)
+    red = (r > 160) & (r > g + 45) & (r > b + 45)
+    green = (g > 130) & (g > r + 25) & (g > b + 20)
+    red_px = int(np.count_nonzero(red))
+    green_px = int(np.count_nonzero(green))
+
+    if green_px >= 30 and green_px >= red_px * 1.4:
+        return {
+            "kind": "safe",
+            "is_hunting": False,
+            "red_px": red_px,
+            "green_px": green_px,
+            "red_span": 0.0,
+            "mid_sat_pct": 0.0,
+        }
+    if red_px >= 30 and red_px >= green_px * 1.4:
+        xs = np.where(red.any(axis=0))[0]
+        red_span = float((xs.max() - xs.min()) / max(1, width)) if len(xs) else 0.0
+        mid_bar = rgb[
+            int(height * 0.895):int(height * 0.955),
+            int(width * 0.16):int(width * 0.28),
+        ]
+        hsv = cv2.cvtColor(mid_bar, cv2.COLOR_RGB2HSV)
+        mid_sat_pct = float(((hsv[:, :, 1] > 85) & (hsv[:, :, 2] > 100)).mean() * 100.0)
+        is_hunting = bool(mid_sat_pct >= 2.0)
+        return {
+            "kind": "battle",
+            "is_hunting": is_hunting,
+            "red_px": red_px,
+            "green_px": green_px,
+            "red_span": round(red_span, 4),
+            "mid_sat_pct": round(mid_sat_pct, 2),
+        }
+    return {
+        "kind": "unknown",
+        "is_hunting": False,
+        "red_px": red_px,
+        "green_px": green_px,
+        "red_span": 0.0,
+        "mid_sat_pct": 0.0,
+    }
+
+
+def _region_map_teleport_template():
+    """Load the cached M-map teleport-circle template from `.local_cache/`."""
+    global _REGION_MAP_TELEPORT_CACHE
+    import cv2
+
+    fpath = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        ".local_cache",
+        "region_map_teleport_icon.png",
+    )
+    if not os.path.isfile(fpath):
+        return None
+    try:
+        mtime = os.path.getmtime(fpath)
+    except OSError:
+        return None
+    if _REGION_MAP_TELEPORT_CACHE is not None and _REGION_MAP_TELEPORT_CACHE[0] == mtime:
+        return _REGION_MAP_TELEPORT_CACHE[1]
+    tpl = cv2.imread(fpath, cv2.IMREAD_GRAYSCALE)
+    if tpl is None or tpl.size == 0:
+        return None
+    _REGION_MAP_TELEPORT_CACHE = (mtime, tpl)
+    return tpl
+
+
+def _region_map_find_teleport_icons(
+    rgb, width: int, height: int, *, template=None
+) -> list[dict[str, Any]]:
+    """Locate clickable teleport-circle icons on the open M region map (~5 ms)."""
+    import cv2
+    import numpy as np
+
+    tpl = _region_map_teleport_template() if template is None else template
+    if tpl is None:
+        return []
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    scale = height / 1440.0
+    tw = max(16, int(round(64 * scale)))
+    tpl_s = cv2.resize(tpl, (tw, tw), interpolation=cv2.INTER_AREA)
+    x0, y0 = int(width * 0.10), int(height * 0.12)
+    x1, y1 = int(width * 0.62), int(height * 0.85)
+    sub = gray[y0:y1, x0:x1]
+    if sub.shape[0] < tw or sub.shape[1] < tw:
+        return []
+    res = cv2.matchTemplate(sub, tpl_s, cv2.TM_CCOEFF_NORMED)
+    ys, xs = np.where(res >= REGION_MAP_TELEPORT_MIN)
+    hits: list[dict[str, Any]] = []
+    for y, x in sorted(zip(ys, xs), key=lambda pt: -res[pt[0], pt[1]]):
+        mx = x0 + int(x) + tw // 2
+        my = y0 + int(y) + tw // 2
+        if any(abs(mx - h["x"]) < tw * 0.6 and abs(my - h["y"]) < tw * 0.6 for h in hits):
+            continue
+        hits.append({"x": mx, "y": my, "score": round(float(res[y, x]), 4)})
+    return hits
+
+
+def _collect_open_region_map(ctx: dict[str, Any], timeout: float = 2.5) -> dict[str, Any]:
+    """Click the upper-left round minimap and wait (80 ms poll) for the M map."""
+    img, rgb = _collect_grab(ctx)
+    if _region_map_is_open(rgb, ctx["width"], ctx["height"]):
+        return {"ok": True, "already_open": True, "rgb": rgb}
+    win_input.click(
+        ctx["left"] + int(ctx["width"] * REGION_MAP_MINIMAP_RATIO[0]),
+        ctx["top"] + int(ctx["height"] * REGION_MAP_MINIMAP_RATIO[1]),
+    )
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        time.sleep(0.08)
+        _img, rgb = _collect_grab(ctx)
+        if _region_map_is_open(rgb, ctx["width"], ctx["height"]):
+            return {"ok": True, "already_open": False, "rgb": rgb}
+    return {"ok": False, "reason": "region_map_not_opened"}
+
+
+def _collect_close_region_map(ctx: dict[str, Any], timeout: float = 2.5) -> dict[str, Any]:
+    """Close the M region map via its upper-left back arrow and wait for field."""
+    win_input.click(
+        ctx["left"] + int(ctx["width"] * REGION_MAP_BACK_RATIO[0]),
+        ctx["top"] + int(ctx["height"] * REGION_MAP_BACK_RATIO[1]),
+    )
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        time.sleep(0.08)
+        _img, rgb = _collect_grab(ctx)
+        if not _region_map_is_open(rgb, ctx["width"], ctx["height"]) and (
+            _skill_find_anchor(rgb, ctx["width"], ctx["height"]) is not None
+        ):
+            return {"ok": True}
+    return {"ok": False, "reason": "region_map_not_closed"}
+
+
+def _collect_autowalk_via_region_map(
+    ctx: dict[str, Any], icon: dict[str, Any], deadline: float
+) -> dict[str, Any]:
+    """Click a teleport-circle icon on the open M map and wait to arrive on pad.
+
+    Immediately stops and reports ``combat_triggered`` if the field skill bar
+    disappears continuously for >= 1.2 s during auto-walking.
+    """
+    import numpy as np
+
+    win_input.click(ctx["left"] + icon["x"], ctx["top"] + icon["y"])
+    # Wait up to 2.5 s for the M map to close automatically after clicking the icon.
+    close_deadline = min(deadline, time.monotonic() + 2.5)
+    map_closed = False
+    while time.monotonic() < close_deadline:
+        time.sleep(0.08)
+        _img, rgb = _collect_grab(ctx)
+        if not _region_map_is_open(rgb, ctx["width"], ctx["height"]):
+            map_closed = True
+            break
+    if not map_closed:
+        _collect_close_region_map(ctx, timeout=1.5)
+
+    walk_deadline = min(deadline, time.monotonic() + 18.0)
+    bar_missing_since: float | None = None
+    last_center = None
+    still_since: float | None = None
+    while time.monotonic() < walk_deadline:
+        time.sleep(0.12)
+        _img, rgb = _collect_grab(ctx)
+        anchor = _skill_find_anchor(rgb, ctx["width"], ctx["height"])
+        if anchor is None:
+            if not _region_map_is_open(rgb, ctx["width"], ctx["height"]):
+                if bar_missing_since is None:
+                    bar_missing_since = time.monotonic()
+                elif time.monotonic() - bar_missing_since >= 1.2:
+                    return {
+                        "ok": False,
+                        "reason": "combat_triggered",
+                        "message": (
+                            "Field skill bar disappeared while auto-walking to the "
+                            "teleport circle (combat triggered); stopping."
+                        ),
+                    }
+            continue
+        bar_missing_since = None
+        f_icon = _teleport_f_read(rgb, ctx["width"], ctx["height"], anchor)
+        if f_icon["is_hand"]:
+            return {"ok": True, "reason": "arrived_on_pad", "f_icon": f_icon}
+        # Detect when camera/party stops moving so we do not hang for 18 s.
+        sample = rgb[
+            int(ctx["height"] * 0.30):int(ctx["height"] * 0.70):8,
+            int(ctx["width"] * 0.30):int(ctx["width"] * 0.70):8,
+        ].astype(np.int16)
+        if last_center is not None:
+            diff = float(np.abs(sample - last_center).mean())
+            if diff < 1.2:
+                if still_since is None:
+                    still_since = time.monotonic()
+                elif time.monotonic() - still_since >= 2.2:
+                    return {
+                        "ok": False,
+                        "reason": "autowalk_stopped_off_pad",
+                        "f_icon": f_icon,
+                    }
+            else:
+                still_since = None
+        last_center = sample
+    return {"ok": False, "reason": "autowalk_timeout"}
+
+
+def _collect_reach_pad_off_circle(ctx: dict[str, Any], deadline: float) -> dict[str, Any]:
+    """Off-pad recovery following SC's exact M-map 3-branch flow.
+
+    1. Open upper-left round minimap (M map).
+    2. Classify current map (2 ms pure pixel, zero OCR):
+       - ``safe`` or ``battle (hunting)``: click teleport-circle icon on M map
+         to auto-walk onto it (abort immediately on ``combat_triggered``).
+       - ``battle (normal)``: close M map and cast slot-5 teleport skill to
+         open 移动魔法阵 directly without walking (zero combat risk).
+    """
+    opened = _collect_open_region_map(ctx)
+    if not opened.get("ok"):
+        return {"ok": False, "reason": opened.get("reason") or "region_map_not_opened"}
+    rgb = opened["rgb"]
+    info = _region_map_classify(rgb, ctx["width"], ctx["height"])
+    kind = info["kind"]
+    is_hunting = info["is_hunting"]
+
+    if kind == "safe" or (kind == "battle" and is_hunting):
+        icons = _region_map_find_teleport_icons(rgb, ctx["width"], ctx["height"])
+        if not icons:
+            _collect_close_region_map(ctx, timeout=1.5)
+            return {
+                "ok": False,
+                "reason": "region_map_no_teleport_icon",
+                "region_map": info,
+            }
+        walk = _collect_autowalk_via_region_map(ctx, icons[0], deadline)
+        walk["region_map"] = info
+        walk["route"] = "region_map_autowalk"
+        walk["icon"] = icons[0]
+        return walk
+
+    if kind == "battle" and not is_hunting:
+        _collect_close_region_map(ctx, timeout=2.0)
+        cast = cast_teleport_skill_bd2(slot=COLLECT_SLOT_TELEPORT)
+        if cast.get("ok"):
+            return {
+                "ok": True,
+                "reason": "opened_map_via_teleport_skill",
+                "route": "teleport_skill_5",
+                "region_map": info,
+                "map_open": True,
+                "teleport": cast,
+            }
+        return {
+            "ok": False,
+            "reason": "teleport_skill_failed",
+            "route": "teleport_skill_5",
+            "region_map": info,
+            "teleport": cast,
+        }
+
+    _collect_close_region_map(ctx, timeout=1.5)
+    return {
+        "ok": False,
+        "reason": "region_map_unclassified",
+        "region_map": info,
+    }
+
+
+def _collect_is_inn_label(label: str | None) -> bool:
+    """Return True when a safe-page footer names an inn/indoor safe room."""
+    text = (label or "").strip()
+    return any(kw in text for kw in COLLECT_NON_TOWN_KEYWORDS)
+
+
+def _collect_pages_match(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """Return True when two teleport-map page snapshots represent the same page."""
+    la = (a.get("page_label") or "").strip()
+    lb = (b.get("page_label") or "").strip()
+    ia = int(a.get("page_index") or 0)
+    ib = int(b.get("page_index") or 0)
+    if la and lb:
+        if la != lb:
+            return False
+        if ia > 0 and ib > 0:
+            return ia == ib
+        return True
+    if ia > 0 and ib > 0:
+        return ia == ib and a.get("page_kind") == b.get("page_kind")
+    return False
 
 
 def _collect_ctx() -> dict[str, Any]:
@@ -2129,7 +2605,7 @@ def _collect_search_seconds(img, slot: dict[str, Any]) -> int | None:
     best = None
     for box in _cassette_ocr(crop, origin=(x0, y0), scale=COLLECT_SEARCH_OCR_SCALE, border=8):
         text = box["text"]
-        if box["score"] < 0.6 or not text.isdigit():
+        if box["score"] < 0.6 or not (text.isascii() and text.isdigit()):
             continue
         value = int(text)
         if 1 <= value <= 999 and (best is None or value > best):
@@ -2258,12 +2734,35 @@ def _collect_gold_ring(ctx: dict[str, Any]) -> dict[str, Any] | None:
     return best
 
 
-def _collect_travel_town(ctx: dict[str, Any], position: int = 1) -> dict[str, Any]:
+def _collect_travel_town(
+    ctx: dict[str, Any],
+    position: int = 1,
+    *,
+    target_label: str | None = None,
+    target_index: int | None = None,
+    page_count: int | None = None,
+) -> dict[str, Any]:
     """Turn to the town page and land on it - numbered marker or gold ring."""
-    turned = _collect_goto_position(ctx, position)
+    turned = _collect_goto_position(
+        ctx,
+        position,
+        target_label=target_label,
+        target_index=target_index,
+        page_count=page_count,
+    )
     if not turned.get("ok"):
         return turned
     page = turned["page"]
+    if page.get("page_kind") != "safe" or _collect_is_inn_label(page.get("page_label")):
+        return {
+            "ok": False,
+            "reason": "town_page_mismatch",
+            "page": page,
+            "message": (
+                f"Refusing to travel: landed on {page.get('page_label')!r} "
+                f"(kind={page.get('page_kind')!r}), which is not the safe town."
+            ),
+        }
     if page["markers"]:
         result = teleport_map_go_bd2(index=1)
         result["via"] = "marker"
@@ -2365,16 +2864,16 @@ def _collect_press(ctx: dict[str, Any], states: dict[str, Any], slot: int) -> di
             )
         else:
             win_input.click(*click_xy)
-        deadline = time.monotonic() + 2.6
+        deadline = time.monotonic() + 2.2
         while time.monotonic() < deadline:
-            time.sleep(0.6)
+            time.sleep(0.12)
             after = _collect_skills(ctx, with_search=False)
             if not after.get("ok"):
                 break
             entry_after = next(s for s in after["skills"] if s["slot"] == slot)
             state_after = entry_after["state"]
             if state_after == "dark":
-                time.sleep(1.0)  # let the collection animation finish
+                time.sleep(0.35)  # brief settle so the next click is not swallowed
                 return {
                     "slot": slot,
                     "pressed": True,
@@ -2393,28 +2892,53 @@ def _collect_press(ctx: dict[str, Any], states: dict[str, Any], slot: int) -> di
 
 
 def _collect_ensure_search(ctx: dict[str, Any]) -> dict[str, Any]:
-    """Make sure 探查 is running; 吸收 must not be pressed without it."""
+    """Make sure 探查 (slot 1) is running; 吸收 must not be pressed without it.
+
+    Unlike slots 2/3/4, 探查 stays bright with a countdown when active and
+    clicking it a second time toggles it OFF. Never route slot 1 through
+    ``_collect_press`` (which retries until dark and can toggle 探查 back off).
+    """
     states = _collect_skills(ctx)
     if not states.get("ok"):
         return {"ok": False, "reason": states.get("reason") or "skill_bar_not_visible"}
     seconds = states.get("search_seconds")
-    if seconds is not None and seconds >= COLLECT_SEARCH_MIN_SECONDS:
+    if seconds is not None and seconds >= 6:
         return {"ok": True, "action": "already_on", "seconds": seconds}
-    pressed = _collect_press(ctx, states, COLLECT_SLOT_SEARCH)
-    # The countdown is drawn a beat after the press: poll instead of reading once
-    # (measured 2026-12-07 - a single read 0.9 s after the press saw no digits
-    # while the buff was in fact running).
-    seconds_after = None
-    for _ in range(5):
-        after = _collect_skills(ctx)
-        if after.get("ok"):
-            seconds_after = after.get("search_seconds")
-            if seconds_after is not None:
-                break
-        time.sleep(0.4)
-    if seconds_after is None:
-        return {"ok": False, "reason": "search_not_on", "press": pressed}
-    return {"ok": True, "action": "cast", "seconds": seconds_after}
+    if seconds is not None:
+        # Wait out the final few seconds of the old buff rather than toggling it off.
+        time.sleep(min(6.5, seconds + 0.5))
+        states = _collect_skills(ctx)
+        if not states.get("ok"):
+            return {"ok": False, "reason": states.get("reason") or "skill_bar_not_visible"}
+        if states.get("search_seconds") is not None:
+            return {"ok": True, "action": "already_on", "seconds": states["search_seconds"]}
+
+    entry = next((s for s in states["skills"] if s["slot"] == COLLECT_SLOT_SEARCH), None)
+    if entry is None or not entry["clickable"]:
+        return {"ok": False, "reason": "search_not_clickable"}
+
+    # Try once at the calibrated ratio, then only fall back to centroid if still off.
+    click_points = [
+        (
+            ctx["left"] + int(ctx["width"] * COLLECT_SLOT1_CLICK_RATIO[0]),
+            ctx["top"] + int(ctx["height"] * COLLECT_SLOT1_CLICK_RATIO[1]),
+        ),
+        (ctx["left"] + entry["center"]["x"], ctx["top"] + entry["center"]["y"]),
+    ]
+    for attempt, (px, py) in enumerate(click_points, start=1):
+        win_input.click(px, py)
+        poll_end = time.monotonic() + 2.0
+        while time.monotonic() < poll_end:
+            time.sleep(0.25)
+            after = _collect_skills(ctx)
+            if after.get("ok") and after.get("search_seconds") is not None:
+                return {
+                    "ok": True,
+                    "action": "cast",
+                    "attempts": attempt,
+                    "seconds": after["search_seconds"],
+                }
+    return {"ok": False, "reason": "search_not_on"}
 
 
 def _collect_page(ctx: dict[str, Any]) -> dict[str, Any]:
@@ -2453,32 +2977,102 @@ def _collect_turn_once(ctx: dict[str, Any], page: dict[str, Any], direction: str
     return None
 
 
-def _collect_scan_pages(ctx: dict[str, Any]) -> dict[str, Any]:
-    """Enumerate the open teleport map's pages from the leftmost one.
+def _collect_order_scanned_pages(seen: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Rotate a cyclically scanned page list so page 1 (the safe town) is index 0."""
+    if len(seen) <= 1:
+        return list(seen)
 
-    Page counts and the order of safe pages differ per cassette (剧情3 has six
-    pages with two safe pages before its first battle page) and the Roman
-    numeral cannot be OCR'd reliably (`战斗Ⅰ` reads as `战斗ⅱ`), so the two
-    battle maps are taken as the first two pages whose footer prefix is 战斗,
-    by position in the enumerated row rather than by a fixed index.
+    # 1. Best signal: exact page_index == 1 from the pill row (prefer safe non-inn
+    #    if OCR/pill detection ever produced duplicate index 1).
+    idx1 = [i for i, p in enumerate(seen) if int(p.get("page_index") or 0) == 1]
+    if len(idx1) == 1:
+        start = idx1[0]
+        return seen[start:] + seen[:start]
+    if len(idx1) > 1:
+        safe_idx1 = [
+            i for i in idx1
+            if seen[i].get("page_kind") == "safe"
+            and not _collect_is_inn_label(seen[i].get("page_label"))
+        ]
+        start = safe_idx1[0] if safe_idx1 else idx1[0]
+        return seen[start:] + seen[:start]
+
+    # 2. Wrap boundary in page_index (e.g. 5 -> 2 if page 1's pill misread).
+    for i in range(len(seen)):
+        prev_idx = int(seen[i - 1].get("page_index") or 0)
+        cur_idx = int(seen[i].get("page_index") or 0)
+        if prev_idx > 0 and cur_idx > 0 and cur_idx < prev_idx:
+            return seen[i:] + seen[:i]
+
+    # 3. Last fallback: first safe page that is not an inn.
+    for i, p in enumerate(seen):
+        if p.get("page_kind") == "safe" and not _collect_is_inn_label(p.get("page_label")):
+            return seen[i:] + seen[:i]
+    return list(seen)
+
+
+def _collect_scan_pages(ctx: dict[str, Any]) -> dict[str, Any]:
+    """Enumerate all unique pages on the open teleport map (cyclic or bounded).
+
+    As of 2026-12-29 the teleport map wraps cyclically at both ends: clicking
+    left on page 1 (``安全 卢戈镇``) jumps to page 5 (``战斗 野猪洞穴``), so
+    clicking left ``COLLECT_TURN_LIMIT`` times never stops at an edge and can
+    land on page 4 (``安全 卢戈旅馆``). Instead, step right one page at a time
+    until the scan returns to the starting page (completing one full cycle), or
+    if an un-wrapped right edge is hit, walk left to collect any earlier pages.
+    Then rotate the unique page list so page 1 is at index 0.
     """
     first = _collect_page(ctx)
     if "移动魔法阵" not in (first.get("title") or ""):
         return {"ok": False, "reason": "map_not_open", "page": first}
-    page = first
-    opened_leftmost = True
-    for _ in range(COLLECT_TURN_LIMIT):
-        nxt = _collect_turn_once(ctx, page, "left")
+
+    reported_count = int(first.get("page_count") or 0)
+    max_steps = min(14, max(COLLECT_TURN_LIMIT, reported_count + 2))
+
+    seen: list[dict[str, Any]] = [first]
+    cur = first
+    cyclic = False
+    hit_right_edge = False
+
+    for _ in range(max_steps):
+        nxt = _collect_turn_once(ctx, cur, "right")
         if nxt is None:
+            hit_right_edge = True
             break
-        opened_leftmost = False
-        page = nxt
-    pages = [page]
-    for _ in range(COLLECT_TURN_LIMIT):
-        nxt = _collect_turn_once(ctx, pages[-1], "right")
-        if nxt is None:
+        if _collect_pages_match(nxt, seen[0]):
+            cyclic = True
             break
-        pages.append(nxt)
+        if any(_collect_pages_match(nxt, p) for p in seen):
+            cyclic = True
+            break
+        seen.append(nxt)
+        cur = nxt
+
+    if hit_right_edge:
+        # Non-cyclic map: walk left from the right edge to pick up pages before
+        # ``first`` in true left-to-right order.
+        left_pages: list[dict[str, Any]] = []
+        for _ in range(max_steps + len(seen)):
+            nxt = _collect_turn_once(ctx, cur, "left")
+            if nxt is None:
+                break
+            cur = nxt
+            if not any(_collect_pages_match(nxt, p) for p in seen) and not any(
+                _collect_pages_match(nxt, p) for p in left_pages
+            ):
+                left_pages.append(nxt)
+        pages = list(reversed(left_pages)) + seen
+    else:
+        pages = _collect_order_scanned_pages(seen)
+
+    town_pos = None
+    for i, p in enumerate(pages):
+        if p.get("page_kind") == "safe" and not _collect_is_inn_label(p.get("page_label")):
+            town_pos = i + 1
+            break
+    town_page = pages[town_pos - 1] if town_pos is not None else pages[0]
+    opened_leftmost = _collect_pages_match(first, town_page)
+
     battles = [
         {"position": i + 1, "page": p}
         for i, p in enumerate(pages)
@@ -2486,31 +3080,79 @@ def _collect_scan_pages(ctx: dict[str, Any]) -> dict[str, Any]:
     ]
     return {
         "ok": True,
+        "cyclic": cyclic,
         "opened_index": first["page_index"],
+        "opened_label": first["page_label"],
         "opened_leftmost": opened_leftmost,
+        "town_position": town_pos,
         "pages": pages,
         "battles": battles,
     }
 
 
-def _collect_goto_position(ctx: dict[str, Any], position: int) -> dict[str, Any]:
-    """Turn the open map to a 1-based page position, counting verified moves."""
-    page = _collect_page(ctx)
-    if "移动魔法阵" not in (page.get("title") or ""):
-        return {"ok": False, "reason": "map_not_open", "page": page}
-    for _ in range(COLLECT_TURN_LIMIT):
-        nxt = _collect_turn_once(ctx, page, "left")
+def _collect_goto_position(
+    ctx: dict[str, Any],
+    position: int,
+    *,
+    target_label: str | None = None,
+    target_index: int | None = None,
+    page_count: int | None = None,
+) -> dict[str, Any]:
+    """Turn the open map to the target page by label/index (cyclic-safe)."""
+    start = _collect_page(ctx)
+    if "移动魔法阵" not in (start.get("title") or ""):
+        return {"ok": False, "reason": "map_not_open", "page": start}
+
+    tgt_label = (target_label or "").strip()
+    tgt_idx = int(target_index or position or 0)
+
+    def _matches(p: dict[str, Any]) -> bool:
+        p_label = (p.get("page_label") or "").strip()
+        p_idx = int(p.get("page_index") or 0)
+        if tgt_label:
+            if p_label == tgt_label:
+                return True
+            return False
+        return tgt_idx > 0 and p_idx == tgt_idx
+
+    if _matches(start):
+        return {"ok": True, "page": start, "position": position, "steps": 0}
+
+    n = int(page_count or start.get("page_count") or 0)
+    cur_idx = int(start.get("page_index") or 0)
+    if n >= 2 and cur_idx > 0 and tgt_idx > 0:
+        right_dist = (tgt_idx - cur_idx) % n
+        left_dist = (cur_idx - tgt_idx) % n
+        direction = "right" if right_dist <= left_dist else "left"
+    else:
+        direction = "right"
+
+    max_steps = min(14, max(COLLECT_TURN_LIMIT, n + 2))
+    cur = start
+    flipped = False
+    for step in range(1, max_steps + 1):
+        nxt = _collect_turn_once(ctx, cur, direction)
         if nxt is None:
+            if flipped:
+                break
+            flipped = True
+            direction = "left" if direction == "right" else "right"
+            continue
+        if _matches(nxt):
+            return {"ok": True, "page": nxt, "position": position, "steps": step}
+        if not flipped and _collect_pages_match(nxt, start):
+            # Completed a full cycle without matching the target.
             break
-        page = nxt
-    if position <= 1:
-        return {"ok": True, "page": page, "position": 1}
-    for step in range(position - 1):
-        nxt = _collect_turn_once(ctx, page, "right")
-        if nxt is None:
-            return {"ok": False, "reason": "page_not_reached", "page": page, "reached": step + 1}
-        page = nxt
-    return {"ok": True, "page": page, "position": position}
+        cur = nxt
+
+    return {
+        "ok": False,
+        "reason": "page_not_reached",
+        "page": cur,
+        "target_position": position,
+        "target_label": target_label,
+        "target_index": tgt_idx,
+    }
 
 
 def _collect_close_map(ctx: dict[str, Any]) -> dict[str, Any]:
@@ -2578,40 +3220,283 @@ def _collect_open_map(ctx: dict[str, Any], timeout: float = 12.0, tries: int = 2
     return last
 
 
+def _collect_map_is_open_fast(img, rgb, width: int, height: int) -> bool:
+    """3 ms pure-pixel check: is the 移动魔法阵 teleport map currently open?"""
+    if _skill_find_anchor(rgb, width, height) is not None:
+        return False
+    if _region_map_is_open(rgb, width, height):
+        return False
+    dashes = _teleport_map_dashes(img, width, height)
+    if dashes["count"] < 2:
+        return False
+    prefix = _teleport_map_prefix(img, width, height)
+    return prefix["colour"] in ("red", "green")
+
+
+def _collect_page_fast(
+    ctx: dict[str, Any], *, with_markers: bool = True, with_label: bool = False
+) -> dict[str, Any]:
+    """Read the open teleport map page in ~5 ms (zero OCR by default)."""
+    import numpy as np
+
+    img, rgb = _collect_grab(ctx)
+    width, height = ctx["width"], ctx["height"]
+    dashes = _teleport_map_dashes(img, width, height)
+    prefix = _teleport_map_prefix(img, width, height)
+    kind = {"red": "battle", "green": "safe"}.get(prefix["colour"], "unknown")
+    markers = (
+        _teleport_map_markers(img, width, height, with_numbers=False)
+        if with_markers
+        else []
+    )
+    # Compact footer pixel signature to detect page change even if pill index misreads.
+    footer_sig = rgb[
+        int(height * 0.885):int(height * 0.940):4,
+        int(width * 0.30):int(width * 0.70):4,
+    ].astype(np.int16)
+    label = (
+        _teleport_map_text(img, width, height, TELEPORT_MAP_FOOTER_REGION)
+        if with_label
+        else ""
+    )
+    return {
+        "open": dashes["count"] >= 2 and prefix["colour"] in ("red", "green"),
+        "page_index": dashes["index"],
+        "page_count": dashes["count"],
+        "page_kind": kind,
+        "prefix": prefix["prefix"],
+        "page_label": label,
+        "markers": markers,
+        "_footer_sig": footer_sig,
+    }
+
+
+def _collect_open_map_fast(ctx: dict[str, Any], timeout: float = 8.0) -> dict[str, Any]:
+    """Open 移动魔法阵 from the pad with 80 ms polling (click F + 'f' fallback)."""
+    img, rgb = _collect_grab(ctx)
+    if _collect_map_is_open_fast(img, rgb, ctx["width"], ctx["height"]):
+        page = _collect_page_fast(ctx)
+        page.update({"ok": True, "opened_by": "already_open"})
+        return page
+
+    anchor = _skill_find_anchor(rgb, ctx["width"], ctx["height"])
+    if anchor is None:
+        return {"ok": False, "reason": "skill_bar_not_visible"}
+    f_icon = _teleport_f_read(rgb, ctx["width"], ctx["height"], anchor)
+    if not f_icon["is_hand"]:
+        # A recent skill cast can briefly hide the F icon; wait up to 1.8 s.
+        wait_end = time.monotonic() + 1.8
+        while time.monotonic() < wait_end:
+            time.sleep(0.12)
+            _i, rgb = _collect_grab(ctx)
+            anchor = _skill_find_anchor(rgb, ctx["width"], ctx["height"])
+            if anchor is None:
+                continue
+            f_icon = _teleport_f_read(rgb, ctx["width"], ctx["height"], anchor)
+            if f_icon["is_hand"]:
+                break
+        if not f_icon["is_hand"]:
+            return {"ok": False, "reason": "not_on_teleport_circle", "f_icon": f_icon}
+
+    win_input.click(ctx["left"] + f_icon["center"]["x"], ctx["top"] + f_icon["center"]["y"])
+    deadline = time.monotonic() + timeout
+    fallback_at = time.monotonic() + 1.2
+    used_fallback = False
+    while time.monotonic() < deadline:
+        time.sleep(0.08)
+        img, rgb = _collect_grab(ctx)
+        if _collect_map_is_open_fast(img, rgb, ctx["width"], ctx["height"]):
+            time.sleep(0.25)  # let map fade-in settle before clicking page arrows
+            page = _collect_page_fast(ctx)
+            page.update({
+                "ok": True,
+                "opened_by": "key_f_fallback" if used_fallback else "click",
+            })
+            return page
+        if not used_fallback and time.monotonic() >= fallback_at:
+            used_fallback = True
+            win_input.press_key("f")
+    return {"ok": False, "reason": "map_not_opened"}
+
+
+def _collect_close_map_fast(ctx: dict[str, Any], timeout: float = 3.0) -> dict[str, Any]:
+    """Close 移动魔法阵 via its back arrow and poll 80 ms until field bar returns."""
+    win_input.click(
+        ctx["left"] + int(ctx["width"] * COLLECT_MAP_BACK[0]),
+        ctx["top"] + int(ctx["height"] * COLLECT_MAP_BACK[1]),
+    )
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        time.sleep(0.08)
+        _img, rgb = _collect_grab(ctx)
+        if _skill_find_anchor(rgb, ctx["width"], ctx["height"]) is not None:
+            return {"ok": True}
+    return {"ok": False, "reason": "map_not_closed"}
+
+
+def _collect_turn_fast(
+    ctx: dict[str, Any], prev_page: dict[str, Any], direction: str
+) -> dict[str, Any] | None:
+    """Click left/right arrow and poll 60 ms until page_index or footer pixels change."""
+    import numpy as np
+
+    fx, fy = COLLECT_MAP_ARROW_RIGHT if direction == "right" else COLLECT_MAP_ARROW_LEFT
+    px = ctx["left"] + int(ctx["width"] * fx)
+    py = ctx["top"] + int(ctx["height"] * fy)
+    prev_idx = prev_page.get("page_index")
+    prev_sig = prev_page.get("_footer_sig")
+
+    for _attempt in range(3):
+        win_input.click(px, py)
+        wait_end = time.monotonic() + 0.9
+        while time.monotonic() < wait_end:
+            time.sleep(0.06)
+            after = _collect_page_fast(ctx, with_markers=True, with_label=False)
+            if not after.get("open"):
+                continue
+            idx_changed = after["page_index"] != prev_idx and after["page_index"] > 0
+            sig_changed = False
+            if prev_sig is not None and after.get("_footer_sig") is not None:
+                if prev_sig.shape == after["_footer_sig"].shape:
+                    sig_changed = float(np.abs(after["_footer_sig"] - prev_sig).mean()) >= 3.5
+            if idx_changed or sig_changed:
+                return after
+        time.sleep(0.15)
+    return None
+
+
+def _collect_travel_page_fast(ctx: dict[str, Any], page: dict[str, Any]) -> dict[str, Any]:
+    """Click marker 1 (or gold ring) on the current teleport-map page and wait for lit field."""
+    import numpy as np
+
+    via = "marker"
+    if page.get("markers"):
+        pt = page["markers"][0]["ring_center"]
+    else:
+        ring = _collect_gold_ring(ctx)
+        if ring is None:
+            return {"ok": False, "reason": "no_marker"}
+        pt = ring["center"]
+        via = "gold_ring"
+
+    win_input.click(ctx["left"] + pt["x"], ctx["top"] + pt["y"])
+    deadline = time.monotonic() + 10.0
+    confirmed_modal = False
+    while time.monotonic() < deadline:
+        time.sleep(0.10)
+        img, rgb = _collect_grab(ctx)
+        # Handle `生成魔法阵` modal if it appears on a safe page.
+        if not confirmed_modal and _teleport_confirm_dialog(img, ctx["width"], ctx["height"]):
+            confirmed_modal = True
+            win_input.click(
+                ctx["left"] + int(ctx["width"] * 0.562),
+                ctx["top"] + int(ctx["height"] * 0.593),
+            )
+            continue
+        if _skill_find_anchor(rgb, ctx["width"], ctx["height"]) is not None:
+            gray_p95 = float(np.percentile(rgb.mean(axis=2), 95))
+            if gray_p95 >= 40.0:
+                time.sleep(0.25)
+                return {
+                    "ok": True,
+                    "reason": "travelled",
+                    "via": via,
+                    "generated_circle": confirmed_modal,
+                    "on_pad": _collect_on_pad(ctx),
+                }
+    return {"ok": False, "reason": "travel_not_confirmed", "via": via}
+
+
+def _collect_goto_town_fast(ctx: dict[str, Any], cur_page: dict[str, Any]) -> dict[str, Any]:
+    """Turn to Page 1 (safe town, never an inn) using shortest cyclic path.
+
+    Uses 1 single OCR check on the candidate page ONLY to guarantee it is not an
+    inn (`旅馆`/`酒馆`/`宿屋`/`客栈`), keeping all turning steps zero-OCR.
+    """
+    def _is_valid_town(p: dict[str, Any]) -> tuple[bool, str]:
+        if p.get("page_kind") != "safe":
+            return False, ""
+        img, _rgb = _collect_grab(ctx)
+        label = _teleport_map_text(img, ctx["width"], ctx["height"], TELEPORT_MAP_FOOTER_REGION)
+        if _collect_is_inn_label(label):
+            return False, label
+        return True, label
+
+    page = cur_page
+    n = int(page.get("page_count") or 5)
+    idx = int(page.get("page_index") or 0)
+    if idx == 1 and page.get("page_kind") == "safe":
+        ok_town, label = _is_valid_town(page)
+        if ok_town:
+            page["page_label"] = label
+            return {"ok": True, "page": page, "steps": 0}
+
+    # Pick shortest cyclic direction toward page 1.
+    if n >= 2 and idx > 1:
+        right_dist = (1 - idx) % n
+        left_dist = (idx - 1) % n
+        direction = "right" if right_dist <= left_dist else "left"
+    else:
+        direction = "left"
+
+    max_steps = min(10, max(6, n + 1))
+    flipped = False
+    for step in range(1, max_steps + 1):
+        nxt = _collect_turn_fast(ctx, page, direction)
+        if nxt is None:
+            if flipped:
+                break
+            flipped = True
+            direction = "left" if direction == "right" else "right"
+            continue
+        page = nxt
+        if page.get("page_kind") == "safe":
+            # Only accept page_index == 1 (or verify non-inn if pill index misread).
+            if page.get("page_index") in (1, 0) or step >= n:
+                ok_town, label = _is_valid_town(page)
+                if ok_town:
+                    page["page_label"] = label
+                    return {"ok": True, "page": page, "steps": step}
+    return {"ok": False, "reason": "safe_page_not_found", "page": page}
+
+
+def _collect_goto_next_battle_fast(ctx: dict[str, Any], cur_page: dict[str, Any]) -> dict[str, Any]:
+    """Step right one page at a time (1 ms red-prefix check, zero OCR) to the next battle page."""
+    page = cur_page
+    for step in range(1, 5):
+        nxt = _collect_turn_fast(ctx, page, "right")
+        if nxt is None:
+            return {"ok": False, "reason": "battle_page_not_found", "page": page}
+        page = nxt
+        if page.get("page_kind") == "battle":
+            return {"ok": True, "page": page, "steps": step}
+    return {"ok": False, "reason": "battle_page_not_found", "page": page}
+
+
 def _collect_on_pad(ctx: dict[str, Any]) -> bool:
-    states = _collect_skills(ctx)
+    states = _collect_skills(ctx, with_search=False)
     return bool(states.get("ok") and states.get("on_pad"))
 
 
 @mcp.tool()
 def collect_map_bd2(timeout: float = 240.0, dry_run: bool = False) -> dict[str, Any]:
-    """跑图收菜: safe town -> battle I -> battle II -> back to the safe town.
+    """跑图收菜 (fast zero-OCR deterministic pipeline + M-map off-pad recovery).
 
-    One call per cassette. It starts by making sure skill group 2 is selected
-    and the party stands on the **safe town's** teleport circle; if the party
-    is somewhere else it travels back to the town first. Then:
-
-    1. safe town: cast `探查` (slot 1) if it is not already running, press
-       `吸收` (slot 2);
-    2. open the map, turn to page 2 (`战斗Ⅰ`), travel, then press `吸收`,
-       `召集`, `制服` (slots 2, 3, 4) once each;
-    3. same on page 3 (`战斗Ⅱ`);
-    4. travel back to page 1 and confirm the party is on the town's circle.
-
-    Each skill is used once per map and the tool verifies the icon dimmed after
-    the press; a dimmed slot is skipped instead of being pressed again. Absorb
-    is never pressed while `探查` is off. Page 1 is taken as the safe town (SC:
-    the leftmost map page), pages 2 and 3 as `战斗Ⅰ` / `战斗Ⅱ`; both are checked
-    by the footer's colour prefix, not by the Roman numeral OCR.
-
-    Returns ``ok``, ``reason`` (``collect_complete`` / ``not_on_teleport_circle``
-    / ``safe_page_not_found`` / ``battle_page_not_found`` / ``search_not_on`` /
-    ``page_not_reached`` / ``timeout`` / ``window_unavailable``), ``steps`` (one
-    entry per action with its verification) and ``maps`` (per-map skill result).
-    ``dry_run=True`` reports the plan and the current state without any input.
+    Flow (SC, 2026-12-29):
+    1. Switch to skill group 2 first.
+    2. Check if standing on a teleport circle (`f_kind == "hand"`):
+       - If NOT on a circle, open the upper-left round minimap (M region map):
+         * safe map -> click teleport-circle icon on M map to auto-walk onto it
+         * battle (hunting map: red no-Roman + bottom-left material icons) ->
+           click teleport-circle icon on M map to auto-walk onto it
+         * battle (normal 战斗Ⅰ/Ⅱ) -> close M map & cast slot-5 teleport skill
+         If combat is triggered during auto-walk, stop immediately and report.
+    3. Fast on-pad pipeline (zero OCR during page turns, millisecond polling):
+       - Page 1 safe town (non-inn verified): `探查` (slot 1) + `吸收` (slot 2)
+       - Next red battle page (`战斗Ⅰ`): travel -> `吸收` / `召集` / `制服`
+       - Next red battle page (`战斗Ⅱ`): travel -> `吸收` / `召集` / `制服`
+       - Page 1 safe town: travel back and confirm on pad.
     """
-    import numpy as np
-
     deadline = time.monotonic() + max(60.0, min(600.0, float(timeout)))
     steps: list[dict[str, Any]] = []
     maps: dict[str, Any] = {}
@@ -2632,26 +3517,27 @@ def collect_map_bd2(timeout: float = 240.0, dry_run: bool = False) -> dict[str, 
     except GameWindowNotFound as exc:
         return fail("window_unavailable", message=str(exc))
 
-    # --- skill group 2 -----------------------------------------------------
-    states = _collect_skills(ctx)
+    # --- Step 1: Close stale map if open, then ensure skill group 2 --------
+    states = _collect_skills(ctx, with_search=False)
     if not states.get("ok"):
-        # A teleport map left open by an earlier run hides the skill bar.
-        img, _rgb = _collect_grab(ctx)
-        title = _teleport_map_text(img, ctx["width"], ctx["height"], TELEPORT_MAP_TITLE_REGION)
-        if "移动魔法阵" in title:
-            closed = _collect_close_map(ctx)
+        img, rgb = _collect_grab(ctx)
+        if _region_map_is_open(rgb, ctx["width"], ctx["height"]):
+            closed = _collect_close_region_map(ctx)
+            steps.append({"step": "close_stale_region_map", **closed})
+            if closed.get("ok"):
+                states = _collect_skills(ctx, with_search=False)
+        elif _collect_map_is_open_fast(img, rgb, ctx["width"], ctx["height"]):
+            closed = _collect_close_map_fast(ctx)
             steps.append({"step": "close_stale_map", **closed})
             if closed.get("ok"):
-                states = _collect_skills(ctx)
+                states = _collect_skills(ctx, with_search=False)
     if not states.get("ok"):
         return fail(
             states.get("reason") or "skill_bar_not_visible",
             message="The field skill bar is not on screen; capture the screen first.",
         )
+
     if states["selected_group"] != COLLECT_GROUP:
-        # The anchor's group index is unreliable (measured twice on 剧情5), so
-        # never trust it alone: ask the used/limit labels, which only group 2
-        # prints, before touching the group button.
         steps.append({
             "step": "check_group",
             "anchor_group": states["selected_group"],
@@ -2672,7 +3558,7 @@ def collect_map_bd2(timeout: float = 240.0, dry_run: bool = False) -> dict[str, 
                 group=states.get("selected_group"),
             )
 
-    # --- reach the safe town's circle --------------------------------------
+    # --- Step 2: Check on_pad; if off pad, use M-map 3-branch recovery -----
     steps.append({"step": "teleport_state", "on_pad": states.get("on_pad")})
     if dry_run:
         return {
@@ -2683,116 +3569,84 @@ def collect_map_bd2(timeout: float = 240.0, dry_run: bool = False) -> dict[str, 
             "on_pad": bool(states.get("on_pad")),
             "dry_run": True,
             "plan": [
-                "make sure the party stands on the safe town's circle (travel to page 1 marker 1 if not)",
-                "town: 探查 (slot 1) + 吸收 (slot 2)",
-                "first battle page (战斗Ⅰ): travel, then 吸收 / 召集 / 制服 (slots 2, 3, 4)",
-                "second battle page (战斗Ⅱ): travel, then 吸收 / 召集 / 制服",
-                "page 1: travel back to the safe town",
+                "ensure skill group 2",
+                "if off pad: open M map -> safe/hunting autowalk to teleport icon, or normal battle cast slot 5",
+                "page 1 safe town (non-inn): 探查 (slot 1) + 吸收 (slot 2)",
+                "next red battle page (战斗Ⅰ): travel -> 吸收 / 召集 / 制服",
+                "next red battle page (战斗Ⅱ): travel -> 吸收 / 召集 / 制服",
+                "return to page 1 safe town",
             ],
         }
-    if states.get("on_pad"):
-        opened = _collect_open_map(ctx)
-    else:
-        # SC: not standing on a circle is rare - try the teleport skill once,
-        # it opens the map on the leftmost safe page, then travel to the town.
-        cast = cast_teleport_skill_bd2(slot=COLLECT_SLOT_TELEPORT)
-        steps.append({
-            "step": "cast_teleport_skill",
-            "ok": cast.get("ok"),
-            "reason": cast.get("reason"),
-        })
-        if not cast.get("ok"):
-            return fail("not_on_teleport_circle", teleport=cast)
-        opened = cast
 
-    if not opened.get("ok"):
-        return fail(opened.get("reason") or "map_not_opened", map_state=opened)
+    opened: dict[str, Any] | None = None
+    if states.get("on_pad"):
+        opened = _collect_open_map_fast(ctx)
+    else:
+        rec = _collect_reach_pad_off_circle(ctx, deadline)
+        steps.append({
+            "step": "off_pad_recovery",
+            "ok": rec.get("ok"),
+            "reason": rec.get("reason"),
+            "route": rec.get("route"),
+            "region_map": rec.get("region_map"),
+        })
+        if not rec.get("ok"):
+            return fail(rec.get("reason") or "off_pad_recovery_failed", recovery=rec)
+        if rec.get("map_open"):
+            opened = _collect_page_fast(ctx)
+            opened["ok"] = bool(opened.get("open"))
+        else:
+            opened = _collect_open_map_fast(ctx)
+
+    if not opened or not opened.get("ok"):
+        return fail((opened or {}).get("reason") or "map_not_opened", map_state=opened)
     steps.append({
         "step": "open_map",
         "page_index": opened.get("page_index"),
         "page_count": opened.get("page_count"),
-        "page_label": opened.get("page_label"),
+        "page_kind": opened.get("page_kind"),
     })
 
-    # Page layout is not fixed: 剧情3 has six pages and two safe pages before
-    # its first battle page, and the Roman numeral cannot be OCR'd reliably, so
-    # enumerate the row and take the first two battle pages as 战斗Ⅰ / 战斗Ⅱ.
-    scan = _collect_scan_pages(ctx)
-    pages = scan.get("pages") or []
-    steps.append({
-        "step": "scan_pages",
-        "ok": scan.get("ok"),
-        "opened_index": scan.get("opened_index"),
-        "page_count": len(pages),
-        "labels": [p["page_label"] for p in pages],
-        "kinds": [p["page_kind"] for p in pages],
-    })
-    if not scan.get("ok") or not pages:
-        return fail(scan.get("reason") or "page_scan_failed", scan=scan)
-    town_page = pages[0]
-    if town_page["page_kind"] != "safe":
-        return fail("safe_page_not_found", page=town_page)
-    battles = scan.get("battles") or []
-    if len(battles) < 2:
-        return fail("battle_pages_not_found", pages=pages)
-    battle_targets = [
-        ("battle1", battles[0]["position"]),
-        ("battle2", battles[1]["position"]),
-    ]
-
-    # The party's own marker is not drawn, so the town circle is underfoot only
-    # when page 1 carries no marker AND the map opened on page 1 (the map opens
-    # on the page the party is on, with one measured exception, so both signals
-    # are required).
-    in_town = bool(scan.get("opened_leftmost")) and not town_page["markers"]
-    if not in_town:
-        if not town_page["markers"]:
-            return fail(
-                "town_not_located",
-                page=town_page,
-                opened_page=scan.get("opened_index"),
-                message=(
-                    "The map did not open on page 1 and page 1 has no marker to "
-                    "travel to, so the safe town cannot be reached from here."
-                ),
-            )
-        go = _collect_travel_town(ctx, 1)
+    # --- Step 3: Reach Page 1 safe town (non-inn verified) -----------------
+    town_turn = _collect_goto_town_fast(ctx, opened)
+    if not town_turn.get("ok"):
+        return fail(town_turn.get("reason") or "safe_page_not_found", page=town_turn.get("page"))
+    town_page = town_turn["page"]
+    town_label = town_page.get("page_label") or "safe_town"
+    already_in_town = (town_turn.get("steps", 1) == 0) and not town_page.get("markers")
+    if already_in_town:
+        closed = _collect_close_map_fast(ctx)
+        steps.append({"step": "close_map", **closed})
+        if not closed.get("ok"):
+            return fail(closed.get("reason") or "map_not_closed")
+    else:
+        go = _collect_travel_page_fast(ctx, town_page)
         steps.append({
             "step": "travel_town",
             "ok": go.get("ok"),
             "reason": go.get("reason"),
-            "via": go.get("via", "marker"),
+            "via": go.get("via"),
             "on_pad": go.get("on_pad"),
         })
         if not go.get("ok"):
             return fail(go.get("reason") or "town_travel_failed", travel=go)
-        settle = _collect_settle_on_pad(ctx)
-        if settle.get("walked"):
-            steps.append({"step": "walk_onto_circle", **settle})
-        if not settle["on_pad"]:
-            return fail("town_not_on_circle", travel=go, settle=settle)
-    else:
-        closed = _collect_close_map(ctx)
-        steps.append({"step": "close_map", **closed})
-        if not closed.get("ok"):
-            return fail(closed.get("reason") or "map_not_closed")
 
-    # --- collect the safe town ---------------------------------------------
+    # --- Step 4: Collect safe town (探查 + 吸收) ---------------------------
     search = _collect_ensure_search(ctx)
     steps.append({"step": "search_town", **search})
     if not search.get("ok"):
         return fail(search.get("reason") or "search_not_on", search=search)
-    states = _collect_skills(ctx)
+    states = _collect_skills(ctx, with_search=False)
     if not states.get("ok"):
         return fail(states.get("reason") or "skill_bar_not_visible")
     maps["town"] = {
-        "page_label": town_page["page_label"],
+        "page_label": town_label,
         "skills": [_collect_press(ctx, states, COLLECT_SLOT_ABSORB)],
     }
     steps.append({"step": "absorb_town", **maps["town"]["skills"][0]})
 
-    # --- battle I and battle II --------------------------------------------
-    for name, page_no in battle_targets:
+    # --- Step 5 & 6: Battle I and Battle II (1 ms red-prefix turns) --------
+    for name in ("battle1", "battle2"):
         if time.monotonic() > deadline:
             return fail("timeout", stage=name)
         settle = _collect_settle_on_pad(ctx)
@@ -2800,39 +3654,22 @@ def collect_map_bd2(timeout: float = 240.0, dry_run: bool = False) -> dict[str, 
             steps.append({"step": "walk_onto_circle", "stage": name, **settle})
         if not settle["on_pad"]:
             return fail("not_on_teleport_circle", stage=name, settle=settle)
-        opened = _collect_open_map(ctx)
+        opened = _collect_open_map_fast(ctx)
         if not opened.get("ok"):
             return fail(opened.get("reason") or "map_not_opened", stage=name, map_state=opened)
-        turned = _collect_goto_position(ctx, page_no)
-        page = turned["page"] if turned.get("ok") else None
-        if not turned.get("ok") or page["page_kind"] != "battle":
-            # The page model can shift inside a cassette; re-enumerate once.
-            rescan = _collect_scan_pages(ctx)
-            steps.append({
-                "step": "rescan_pages",
-                "stage": name,
-                "ok": rescan.get("ok"),
-                "labels": [p["page_label"] for p in rescan.get("pages") or []],
-            })
-            index = 0 if name == "battle1" else 1
-            if not rescan.get("ok") or len(rescan.get("battles") or []) <= index:
-                return fail("battle_page_not_found", stage=name, page=page)
-            page_no = rescan["battles"][index]["position"]
-            turned = _collect_goto_position(ctx, page_no)
-            if not turned.get("ok"):
-                return fail(turned["reason"], stage=name, page=turned.get("page"))
-            page = turned["page"]
+        turned = _collect_goto_next_battle_fast(ctx, opened)
+        if not turned.get("ok"):
+            return fail(turned.get("reason") or "battle_page_not_found", stage=name, page=turned.get("page"))
+        page = turned["page"]
         steps.append({
             "step": "map_page",
             "stage": name,
             "page_index": page["page_index"],
-            "page_label": page["page_label"],
             "page_kind": page["page_kind"],
             "markers": len(page["markers"]),
+            "turns": turned.get("steps"),
         })
-        if page["page_kind"] != "battle":
-            return fail("battle_page_not_found", stage=name, page=page)
-        go = teleport_map_go_bd2(index=1)
+        go = _collect_travel_page_fast(ctx, page)
         steps.append({
             "step": "travel",
             "stage": name,
@@ -2848,29 +3685,35 @@ def collect_map_bd2(timeout: float = 240.0, dry_run: bool = False) -> dict[str, 
             return fail(search.get("reason") or "search_not_on", stage=name, search=search)
         results = []
         for slot in (COLLECT_SLOT_ABSORB, COLLECT_SLOT_SUMMON, COLLECT_SLOT_SUBDUE):
-            states = _collect_skills(ctx)
+            states = _collect_skills(ctx, with_search=False)
             if not states.get("ok"):
                 return fail(states.get("reason") or "skill_bar_not_visible", stage=name)
             result = _collect_press(ctx, states, slot)
             results.append(result)
             steps.append({"step": f"skill_{slot}", "stage": name, **result})
-        maps[name] = {"page_label": page["page_label"], "skills": results}
+        maps[name] = {"page_index": page["page_index"], "skills": results}
 
-    # --- back to the safe town ---------------------------------------------
+    # --- Step 7: Return to Page 1 safe town --------------------------------
     if time.monotonic() > deadline:
         return fail("timeout", stage="return")
-    if not _collect_on_pad(ctx):
+    settle_ret = _collect_settle_on_pad(ctx)
+    if settle_ret.get("walked"):
+        steps.append({"step": "walk_onto_circle", "stage": "return_open", **settle_ret})
+    if not settle_ret["on_pad"]:
         return fail("not_on_teleport_circle", stage="return")
-    opened = _collect_open_map(ctx)
+    opened = _collect_open_map_fast(ctx)
     if not opened.get("ok"):
         return fail(opened.get("reason") or "map_not_opened", stage="return", map_state=opened)
-    go = _collect_travel_town(ctx, 1)
+    ret_turn = _collect_goto_town_fast(ctx, opened)
+    if not ret_turn.get("ok"):
+        return fail(ret_turn.get("reason") or "safe_page_not_found", stage="return")
+    go = _collect_travel_page_fast(ctx, ret_turn["page"])
     steps.append({
         "step": "travel_town",
         "stage": "return",
         "ok": go.get("ok"),
         "reason": go.get("reason"),
-        "via": go.get("via", "marker"),
+        "via": go.get("via"),
         "on_pad": go.get("on_pad"),
     })
     if not go.get("ok"):
