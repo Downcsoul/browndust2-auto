@@ -371,6 +371,34 @@ class TestCollectMapCyclic(unittest.TestCase):
         self.assertTrue(collect_map._collect_is_inn_label("安全 雷瓦汀基地救护站"))
         self.assertFalse(collect_map._collect_is_inn_label("安全 雷瓦汀基地"))
 
+    def test_collect_gold_ring_detects_story12_broken_ring(self):
+        import numpy as np
+
+        h, w = 1440, 2560
+        rgb = np.full((h, w, 3), 25, dtype=np.uint8)
+        # Draw a broken gold ring (4 disconnected thin arcs around (1157, 690))
+        # plus the amber triangle above at y=622..638 — mimicking Story 12 埃克夏城.
+        cx, cy = 1157, 690
+        yy, xx = np.ogrid[:h, :w]
+        rr = np.hypot(xx - cx, yy - cy)
+        ang = np.degrees(np.arctan2(yy - cy, xx - cx))
+        ring = (rr >= 36) & (rr <= 42)
+        broken = ring & (
+            ((ang >= -70) & (ang <= -20))
+            | ((ang >= 20) & (ang <= 70))
+            | ((ang >= 110) & (ang <= 160))
+            | ((ang >= -160) & (ang <= -110))
+        )
+        pointer = (yy >= 622) & (yy <= 638) & (np.abs(xx - cx) <= 8)
+        rgb[broken | pointer] = (210, 165, 65)
+
+        ctx = {"left": 0, "top": 0, "width": w, "height": h}
+        with mock.patch.object(collect_map, "_collect_grab", return_value=(None, rgb)):
+            ring_hit = collect_map._collect_gold_ring(ctx)
+        self.assertIsNotNone(ring_hit)
+        self.assertAlmostEqual(ring_hit["center"]["x"], cx, delta=4)
+        self.assertAlmostEqual(ring_hit["center"]["y"], cy, delta=12)
+
 
 if __name__ == "__main__":
     unittest.main()

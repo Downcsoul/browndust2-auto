@@ -527,44 +527,74 @@ def _collect_ensure_group(ctx: dict[str, Any]) -> dict[str, Any]:
 def _collect_gold_ring(ctx: dict[str, Any]) -> dict[str, Any] | None:
     """Find the gold-ring landing spot that a town-layout safe page uses.
 
-    Measured 2026-12-07 on 剧情5 page 1 (``安全 亚拉里克城``): the destination is
-    a gold circle with the amber triangle above it and **no** white number chip,
-    so the numbered-marker detector finds nothing and ``_srv().teleport_map_go_bd2``
-    answers ``no_marker``. The ring is still a large saturated gold blob, which
-    is what this looks for. Returns ``None`` when nothing that big is on the map.
+    Handles both intact gold rings (Story 5 ``安全 亚拉里克城``) and broken/fragmented
+    gold rings (Story 12 ``安全 埃克夏城``, where the ring splits into thin arcs plus
+    the amber pointer above it, causing raw connected components to drop every arc).
+    Uses a combined HSV + RGB gold mask, morphologically closes/dilates nearby arcs
+    into one component, validates against the raw gold pixel count, and nudges the
+    click centre slightly downward when the top pointer makes the bbox taller than
+    wide. Returns ``None`` when no ring-sized gold target is present.
     """
     import cv2
     import numpy as np
 
     _img, rgb = _collect_grab(ctx)
     width, height = ctx["width"], ctx["height"]
+    scale = height / 1440.0
     hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
-    mask = (
+    r = rgb[:, :, 0].astype(np.int16)
+    g = rgb[:, :, 1].astype(np.int16)
+    b = rgb[:, :, 2].astype(np.int16)
+    hsv_gold = (
         (hsv[:, :, 0] >= 12) & (hsv[:, :, 0] <= 45)
         & (hsv[:, :, 1] > 110) & (hsv[:, :, 2] > 150)
-    ).astype(np.uint8)
-    mask[: int(height * 0.10), :] = 0
-    mask[int(height * 0.86):, :] = 0
-    mask[:, : int(width * 0.12)] = 0
-    mask[:, int(width * 0.88):] = 0
-    count, _labels, stats, centers = cv2.connectedComponentsWithStats(mask)
+    )
+    rgb_gold = (r > 150) & (g > 110) & (b < 120) & ((r - b) > 60)
+    raw_mask = (hsv_gold | rgb_gold).astype(np.uint8)
+    raw_mask[: int(height * 0.10), :] = 0
+    raw_mask[int(height * 0.86):, :] = 0
+    raw_mask[:, : int(width * 0.18)] = 0
+    raw_mask[:, int(width * 0.82):] = 0
+
+    # Dilate to fuse fragmented arcs of a broken gold ring (gaps up to ~32 px at 1440p).
+    k = max(9, int(round(33 * scale)) | 1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    fused = cv2.dilate(raw_mask, kernel, iterations=1)
+
+    count, _labels, stats, _centers = cv2.connectedComponentsWithStats(fused)
+    min_raw_area = int(round(250 * scale * scale))
+    max_raw_area = int(round(45000 * scale * scale))
     best = None
     for i in range(1, count):
-        x, y, bw, bh, area = stats[i]
-        if not (500 <= area <= 40000):
+        x, y, bw, bh, _fused_area = [int(v) for v in stats[i]]
+        # Recover tight bbox of the underlying raw gold pixels inside this cluster.
+        sub = raw_mask[y : y + bh, x : x + bw]
+        raw_area = int(np.count_nonzero(sub))
+        if not (min_raw_area <= raw_area <= max_raw_area):
             continue
-        if not (0.55 <= bw / max(1, bh) <= 1.9):
+        ys, xs = np.nonzero(sub)
+        rx0, rx1 = x + int(xs.min()), x + int(xs.max())
+        ry0, ry1 = y + int(ys.min()), y + int(ys.max())
+        rbw, rbh = max(1, rx1 - rx0 + 1), max(1, ry1 - ry0 + 1)
+        if not (0.50 <= rbw / rbh <= 1.95):
             continue
-        radius = float((bw + bh) / 4.0)
-        if not (22.0 <= radius <= 130.0):
+        radius = float((rbw + rbh) / 4.0)
+        if not (20.0 * scale <= radius <= 140.0 * scale):
             continue
-        if best is None or area > best["area"]:
+        cx = (rx0 + rx1) / 2.0
+        cy = (ry0 + ry1) / 2.0
+        # The amber pointer sits above the ring, pulling the bbox centre slightly up;
+        # nudge downward toward the ring centre (measured +10 px on 2560x1440 Story 12).
+        if rbh > rbw:
+            cy += min(12.0 * scale, (rbh - rbw) * 0.38)
+        if best is None or raw_area > best["area"]:
             best = {
-                "area": int(area),
+                "area": raw_area,
                 "radius": round(radius, 1),
+                "bbox": [rx0, ry0, rx1, ry1],
                 "center": {
-                    "x": int(round(float(centers[i][0]))),
-                    "y": int(round(float(centers[i][1]))),
+                    "x": int(round(cx)),
+                    "y": int(round(cy)),
                 },
             }
     return best
