@@ -72,7 +72,7 @@ COLLECT_MAP_ARROW_RIGHT = (0.805, 0.480)
 COLLECT_MAP_BACK = (0.067, 0.042)
 COLLECT_TURN_LIMIT = 8
 COLLECT_SEARCH_OCR_SCALE = 3.0
-COLLECT_NON_TOWN_KEYWORDS = ("旅馆", "酒馆", "宿屋", "客栈")
+COLLECT_NON_TOWN_KEYWORDS = ("旅馆", "酒馆", "宿屋", "客栈", "救护站", "医务室", "休息室", "保健室")
 
 # Region map (opened by clicking the upper-left round minimap or pressing M).
 REGION_MAP_MINIMAP_RATIO = (0.150, 0.240)
@@ -639,17 +639,21 @@ def _collect_travel_town(
     return {"ok": False, "reason": "travel_not_confirmed", "via": "gold_ring", "ring": ring}
 
 
-def _collect_settle_on_pad(ctx: dict[str, Any]) -> dict[str, Any]:
-    """After a travel, walk onto the ring when the drop-off missed it.
+def _collect_settle_on_pad(ctx: dict[str, Any], wait_seconds: float = 2.0) -> dict[str, Any]:
+    """Confirm the party is on the teleport circle; walk only if truly off-pad.
 
-    Measured 2026-12-07 on 剧情5: both the cassette entry and the return landed
-    the party just off the ring, and the direction that looks right on screen is
-    not the one that works - the ring looked *below* the party while ``s`` walked
-    away and ``w`` walked on. A few short steps are tried in turn, re-reading the
-    F icon after each.
+    Skill cast animations (探查 / 吸收 / 召集 / 制服) briefly hide the F hand icon
+    for 0.5-1.8 s while the party never moved. Poll for ``wait_seconds`` first
+    before sending any WASD input so we never walk off a circle we are already
+    standing on (caught live on Story 13 Battle I, 2026-12-30).
     """
     if _collect_on_pad(ctx):
         return {"on_pad": True, "walked": False}
+    wait_end = time.monotonic() + max(0.0, float(wait_seconds))
+    while time.monotonic() < wait_end:
+        time.sleep(0.15)
+        if _collect_on_pad(ctx):
+            return {"on_pad": True, "walked": False, "waited_for_f": True}
     for keys in (["w"], ["s"], ["a"], ["d"]):
         walked = _srv().walk_onto_teleport_circle_bd2(
             keys=keys, seconds=0.28, max_steps=2, settle=0.5
@@ -727,6 +731,40 @@ def _collect_press(ctx: dict[str, Any], states: dict[str, Any], slot: int) -> di
     }
 
 
+def _collect_sanitize(value: Any) -> Any:
+    """Strip internal keys (e.g. `_footer_sig`) and non-JSON types before MCP serialization."""
+    if isinstance(value, dict):
+        return {
+            str(k): _collect_sanitize(v)
+            for k, v in value.items()
+            if not str(k).startswith("_")
+        }
+    if isinstance(value, (list, tuple)):
+        return [_collect_sanitize(v) for v in value]
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    # Avoid leaking numpy.ndarray / PIL.Image into FastMCP JSON serializer.
+    if hasattr(value, "tolist") and hasattr(value, "shape"):
+        return f"<ndarray shape={getattr(value, 'shape', None)}>"
+    return str(value)
+
+
+def _collect_wait_skills(
+    ctx: dict[str, Any], *, timeout: float = 3.0, with_search: bool = False
+) -> dict[str, Any]:
+    """Poll briefly for the field skill bar to stabilize right after a map travel."""
+    last = _collect_skills(ctx, with_search=with_search)
+    if last.get("ok"):
+        return last
+    deadline = time.monotonic() + max(0.2, float(timeout))
+    while time.monotonic() < deadline:
+        time.sleep(0.12)
+        last = _collect_skills(ctx, with_search=with_search)
+        if last.get("ok"):
+            return last
+    return last
+
+
 def _collect_ensure_search(ctx: dict[str, Any]) -> dict[str, Any]:
     """Make sure 探查 (slot 1) is running; 吸收 must not be pressed without it.
 
@@ -734,7 +772,7 @@ def _collect_ensure_search(ctx: dict[str, Any]) -> dict[str, Any]:
     clicking it a second time toggles it OFF. Never route slot 1 through
     ``_collect_press`` (which retries until dark and can toggle 探查 back off).
     """
-    states = _collect_skills(ctx)
+    states = _collect_wait_skills(ctx, timeout=3.0, with_search=True)
     if not states.get("ok"):
         return {"ok": False, "reason": states.get("reason") or "skill_bar_not_visible"}
     seconds = states.get("search_seconds")
@@ -1216,8 +1254,11 @@ def _collect_travel_page_fast(ctx: dict[str, Any], page: dict[str, Any]) -> dict
         via = "gold_ring"
 
     win_input.click(ctx["left"] + pt["x"], ctx["top"] + pt["y"])
-    deadline = time.monotonic() + 10.0
+    deadline = time.monotonic() + 15.0
+    retry_at = time.monotonic() + 2.2
+    retried_click = False
     confirmed_modal = False
+    lit_streak = 0
     while time.monotonic() < deadline:
         time.sleep(0.10)
         img, rgb = _collect_grab(ctx)
@@ -1231,23 +1272,41 @@ def _collect_travel_page_fast(ctx: dict[str, Any], page: dict[str, Any]) -> dict
             continue
         if _srv()._skill_find_anchor(rgb, ctx["width"], ctx["height"]) is not None:
             gray_p95 = float(np.percentile(rgb.mean(axis=2), 95))
-            if gray_p95 >= 40.0:
-                time.sleep(0.25)
-                return {
-                    "ok": True,
-                    "reason": "travelled",
-                    "via": via,
-                    "generated_circle": confirmed_modal,
-                    "on_pad": _collect_on_pad(ctx),
-                }
-    return {"ok": False, "reason": "travel_not_confirmed", "via": via}
+            if gray_p95 >= 25.0:
+                lit_streak += 1
+                if lit_streak >= 2:
+                    time.sleep(0.25)
+                    return {
+                        "ok": True,
+                        "reason": "travelled",
+                        "via": via,
+                        "retried_click": retried_click,
+                        "generated_circle": confirmed_modal,
+                        "on_pad": _collect_on_pad(ctx),
+                    }
+            else:
+                lit_streak = 0
+            continue
+        lit_streak = 0
+        # If the teleport map is still open after 2.2 s, the first click was swallowed; retry once.
+        if (
+            not retried_click
+            and not confirmed_modal
+            and time.monotonic() >= retry_at
+            and _collect_map_is_open_fast(img, rgb, ctx["width"], ctx["height"])
+        ):
+            retried_click = True
+            win_input.click(ctx["left"] + pt["x"], ctx["top"] + pt["y"])
+    return {"ok": False, "reason": "travel_not_confirmed", "via": via, "retried_click": retried_click}
 
 
 def _collect_goto_town_fast(ctx: dict[str, Any], cur_page: dict[str, Any]) -> dict[str, Any]:
-    """Turn to Page 1 (safe town, never an inn) using shortest cyclic path.
+    """Turn to the safe town page (never an inn) using shortest cyclic path.
 
-    Uses 1 single OCR check on the candidate page ONLY to guarantee it is not an
-    inn (`旅馆`/`酒馆`/`宿屋`/`客栈`), keeping all turning steps zero-OCR.
+    Does NOT trust ``page_index == 1`` exclusively: on cassettes like Story 13
+    (4 real pages), the pill row can misread 4 pages as 5 and page 1 as index 2.
+    Therefore ANY page with green ``safe`` prefix is checked via one fast OCR
+    call and accepted as soon as it is confirmed not to be an inn.
     """
     def _is_valid_town(p: dict[str, Any]) -> tuple[bool, str]:
         if p.get("page_kind") != "safe":
@@ -1261,7 +1320,7 @@ def _collect_goto_town_fast(ctx: dict[str, Any], cur_page: dict[str, Any]) -> di
     page = cur_page
     n = int(page.get("page_count") or 5)
     idx = int(page.get("page_index") or 0)
-    if idx == 1 and page.get("page_kind") == "safe":
+    if page.get("page_kind") == "safe":
         ok_town, label = _is_valid_town(page)
         if ok_town:
             page["page_label"] = label
@@ -1287,13 +1346,11 @@ def _collect_goto_town_fast(ctx: dict[str, Any], cur_page: dict[str, Any]) -> di
             continue
         page = nxt
         if page.get("page_kind") == "safe":
-            # Only accept page_index == 1 (or verify non-inn if pill index misread).
-            if page.get("page_index") in (1, 0) or step >= n:
-                ok_town, label = _is_valid_town(page)
-                if ok_town:
-                    page["page_label"] = label
-                    return {"ok": True, "page": page, "steps": step}
-    return {"ok": False, "reason": "safe_page_not_found", "page": page}
+            ok_town, label = _is_valid_town(page)
+            if ok_town:
+                page["page_label"] = label
+                return {"ok": True, "page": page, "steps": step}
+    return {"ok": False, "reason": "safe_page_not_found", "page": _collect_sanitize(page)}
 
 
 def _collect_goto_next_battle_fast(ctx: dict[str, Any], cur_page: dict[str, Any]) -> dict[str, Any]:
@@ -1345,7 +1402,7 @@ def collect_map_bd2(timeout: float = 240.0, dry_run: bool = False) -> dict[str, 
             "dry_run": dry_run,
         }
         result.update(extra)
-        return result
+        return _collect_sanitize(result)
 
     try:
         ctx = _collect_ctx()
@@ -1471,7 +1528,7 @@ def collect_map_bd2(timeout: float = 240.0, dry_run: bool = False) -> dict[str, 
     steps.append({"step": "search_town", **search})
     if not search.get("ok"):
         return fail(search.get("reason") or "search_not_on", search=search)
-    states = _collect_skills(ctx, with_search=False)
+    states = _collect_wait_skills(ctx, timeout=2.5, with_search=False)
     if not states.get("ok"):
         return fail(states.get("reason") or "skill_bar_not_visible")
     maps["town"] = {
@@ -1520,7 +1577,7 @@ def collect_map_bd2(timeout: float = 240.0, dry_run: bool = False) -> dict[str, 
             return fail(search.get("reason") or "search_not_on", stage=name, search=search)
         results = []
         for slot in (COLLECT_SLOT_ABSORB, COLLECT_SLOT_SUMMON, COLLECT_SLOT_SUBDUE):
-            states = _collect_skills(ctx, with_search=False)
+            states = _collect_wait_skills(ctx, timeout=2.5, with_search=False)
             if not states.get("ok"):
                 return fail(states.get("reason") or "skill_bar_not_visible", stage=name)
             result = _collect_press(ctx, states, slot)

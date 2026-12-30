@@ -1044,10 +1044,10 @@ TELEPORT_F_CHIP_DIST = (1.05, 1.95)  # chip centre distance / plate radius
 TELEPORT_F_CENTRE_R = 0.20     # palm sample radius / plate radius
 TELEPORT_F_RING = (0.28, 0.50)  # plate ring sample band / plate radius
 TELEPORT_F_DELTA_MIN = 35.0    # ring minus palm fallback when no local template is cached
-TELEPORT_F_PATCH_RATIO = 0.56  # inner-plate half-size / plate radius (captures glyph without outer rim)
-TELEPORT_F_SEARCH_MARGIN = 0.14  # extra half-size / plate radius to tolerate +-6 px anchor drift
+TELEPORT_F_PATCH_RATIO = 0.38  # inner-plate half-size / plate radius (strictly inside opaque plate, immune to snow/dark bg)
+TELEPORT_F_SEARCH_MARGIN = 0.12  # extra half-size / plate radius to tolerate +-6 px anchor drift
 TELEPORT_F_TEMPLATE_SIZE = 48  # canonical grayscale template side length (px)
-TELEPORT_F_TEMPLATE_MIN = 0.78  # minimum TM_CCOEFF_NORMED score to classify an F icon
+TELEPORT_F_TEMPLATE_MIN = 0.76  # minimum TM_CCOEFF_NORMED score to classify an F icon
 TELEPORT_F_TEMPLATE_MARGIN = 0.08  # hand must beat every other cached F-icon class by this margin
 TELEPORT_PAD_GLYPH_MIN = 0.5   # % of the character ROI covered by cyan glyphs
 TELEPORT_PAD_ROI = (0.34, 0.40, 0.68, 0.74)  # x0, y0, x1, y1 as fractions
@@ -1213,14 +1213,23 @@ def _teleport_f_read(rgb, width: int, height: int, anchor: dict[str, Any]) -> di
     delta = ring - centre
 
     present = chip is not None
-    if present:
+    # On bright snow maps (e.g. Story 13), the white `F` chip can merge into the
+    # white snow background (`chip is None`), even though the dark hand plate is
+    # clearly present (`delta >= 25`). Run the inner-plate template classifier in
+    # that case too; empty scenery fails both `delta >= 25` and `hand >= 0.76`.
+    if present or delta >= 25.0:
         cls = _teleport_f_classify(gray, fx, fy, radius)
         if cls["classifier"] == "template":
             is_hand = bool(cls["is_hand"])
             f_kind = cls["f_kind"]
-        else:
+            if not present and f_kind != "unknown":
+                present = True
+        elif present:
             is_hand = bool(delta > TELEPORT_F_DELTA_MIN)
             f_kind = "hand" if is_hand else "unknown"
+        else:
+            is_hand = False
+            f_kind = "none"
     else:
         cls = {"classifier": "none", "scores": {}}
         is_hand = False

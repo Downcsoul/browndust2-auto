@@ -314,6 +314,63 @@ class TestCollectMapCyclic(unittest.TestCase):
         self.assertEqual(res["page"]["page_index"], 3)
         self.assertEqual(res["steps"], 2)
 
+    def test_collect_sanitize_strips_footer_sig_and_is_json_serializable(self):
+        import json
+        import numpy as np
+
+        raw = {
+            "ok": False,
+            "reason": "safe_page_not_found",
+            "page": {
+                "page_index": 2,
+                "page_kind": "safe",
+                "_footer_sig": np.zeros((10, 20, 3), dtype=np.int16),
+            },
+            "raw_arr": np.ones((4, 4), dtype=np.uint8),
+        }
+        cleaned = collect_map._collect_sanitize(raw)
+        self.assertNotIn("_footer_sig", cleaned["page"])
+        # Must serialize cleanly without TypeError on numpy.ndarray.
+        encoded = json.dumps(cleaned, ensure_ascii=False)
+        self.assertIn("safe_page_not_found", encoded)
+
+    def test_goto_town_fast_handles_story13_pill_misread_and_skips_inn(self):
+        # Story 13 scenario: 4 real pages, pill row misreads town as index=2 of 5.
+        ctx = {"left": 0, "top": 0, "width": 2560, "height": 1440}
+        misread_town = {"page_index": 2, "page_count": 5, "page_kind": "safe", "markers": []}
+        with mock.patch.object(collect_map, "_collect_grab", return_value=(None, None)), \
+             mock.patch.object(server, "_teleport_map_text", return_value="安全 雪之歌小镇"):
+            res = collect_map._collect_goto_town_fast(ctx, misread_town)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["steps"], 0)
+        self.assertEqual(res["page"]["page_label"], "安全 雪之歌小镇")
+
+        # When opened on an inn (also green safe), it must NOT accept it and must turn to town.
+        inn_page = {"page_index": 4, "page_count": 5, "page_kind": "safe", "markers": [1]}
+        with mock.patch.object(collect_map, "_collect_grab", return_value=(None, None)), \
+             mock.patch.object(server, "_teleport_map_text", side_effect=["安全 旅馆", "安全 雪之歌小镇"]), \
+             mock.patch.object(collect_map, "_collect_turn_fast", return_value=misread_town):
+            res2 = collect_map._collect_goto_town_fast(ctx, inn_page)
+        self.assertTrue(res2["ok"])
+        self.assertEqual(res2["steps"], 1)
+        self.assertEqual(res2["page"]["page_label"], "安全 雪之歌小镇")
+
+    def test_wait_skills_recovers_from_transient_missing_bar(self):
+        seq = [
+            {"ok": False, "reason": "skill_bar_not_visible"},
+            {"ok": False, "reason": "skill_bar_not_visible"},
+            {"ok": True, "skills": [], "selected_group": 2},
+        ]
+        with mock.patch.object(collect_map, "_collect_skills", side_effect=seq), \
+             mock.patch.object(collect_map.time, "sleep", return_value=None):
+            res = collect_map._collect_wait_skills({}, timeout=1.0, with_search=False)
+        self.assertTrue(res["ok"])
+
+
+        # Story 9 infirmary (救护站) must also be rejected as non-town safe room.
+        self.assertTrue(collect_map._collect_is_inn_label("安全 雷瓦汀基地救护站"))
+        self.assertFalse(collect_map._collect_is_inn_label("安全 雷瓦汀基地"))
+
 
 if __name__ == "__main__":
     unittest.main()
